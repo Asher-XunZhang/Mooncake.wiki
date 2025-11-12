@@ -1,14 +1,148 @@
 ```text
-target_include_directories(mooncake_conductor PRIVATE
-    ${CMAKE_SOURCE_DIR}/mooncake-store/include                                # rpc_types.h
-    ${CMAKE_SOURCE_DIR}/mooncake-store/include/cachelib_memory_allocator/include     # Likely.h
-    ${CMAKE_SOURCE_DIR}/mooncake-store/include/cachelib_memory_allocator/fake_include # folly头文件
-    ${CMAKE_SOURCE_DIR}/mooncake-store/include/cachelib_memory_allocator             # Slab.h
-    ${CMAKE_SOURCE_DIR}/mooncake-store/include/cachelib_memory_allocator/common      # 工具头文件
-    ${CMAKE_SOURCE_DIR}/mooncake-store/include/hf3fs                         # hf3fs.h
-    ${CMAKE_SOURCE_DIR}/mooncake-store/include/offset_allocator               # offset_allocator.hpp
-    ${CMAKE_SOURCE_DIR}/mooncake-store/include/utils                         # 工具头文件
-)
+
+# 函数：格式化打印目录列表
+function(print_include_dirs)
+    message(STATUS "=== STORE_INCLUDE_DIRS (${ARGC} directories) ===")
+    
+    if(NOT STORE_INCLUDE_DIRS)
+        message(WARNING "STORE_INCLUDE_DIRS is empty!")
+        return()
+    endif()
+    
+    # 获取列表长度
+    list(LENGTH STORE_INCLUDE_DIRS dir_count)
+    message(STATUS "Total directories found: ${dir_count}")
+    
+    # 打印每个目录，带序号
+    set(index 0)
+    foreach(dir ${STORE_INCLUDE_DIRS})
+        math(EXPR index "${index} + 1")
+        
+        # 检查目录是否存在
+        if(EXISTS ${dir})
+            message(STATUS "[${index}] ${dir} ✓")
+        else()
+            message(WARNING "[${index}] ${dir} ✗ (Directory not found)")
+        endif()
+        
+        # 可选：打印目录下的头文件数量
+        if(PRINT_HEADER_COUNT)
+            file(GLOB header_files "${dir}/*.h" "${dir}/*.hpp")
+            list(LENGTH header_files header_count)
+            message(STATUS "     Contains ${header_count} header files")
+        endif()
+    endforeach()
+    message(STATUS "================================================")
+endfunction()
+
+# 函数：打印目录树状结构
+function(print_include_dir_tree)
+    if(NOT STORE_INCLUDE_DIRS)
+        return()
+    endif()
+    
+    message(STATUS "=== STORE_INCLUDE_DIRS Tree Structure ===")
+    
+    # 按路径深度排序
+    set(sorted_dirs ${STORE_INCLUDE_DIRS})
+    list(SORT sorted_dirs)
+    
+    foreach(dir ${sorted_dirs})
+        # 计算相对于源码目录的路径
+        file(RELATIVE_PATH rel_dir ${CMAKE_SOURCE_DIR} ${dir})
+        
+        # 计算缩进（基于路径深度）
+        string(REPLACE "/" ";" path_parts ${rel_dir})
+        list(LENGTH path_parts depth)
+        math(EXPR indent "${depth} * 2")
+        
+        # 生成缩进字符串
+        string(REPEAT "  " ${indent} indent_str)
+        
+        # 获取目录名
+        get_filename_component(dir_name ${dir} NAME)
+        
+        message(STATUS "${indent_str}├── ${dir_name}/")
+        
+        # 可选：打印目录下的文件
+        if(PRINT_DIR_CONTENTS)
+            file(GLOB dir_files "${dir}/*")
+            foreach(file ${dir_files})
+                get_filename_component(file_name ${file} NAME)
+                if(IS_DIRECTORY ${file})
+                    message(STATUS "${indent_str}│   ├── ${file_name}/")
+                else()
+                    get_filename_component(ext ${file} EXT)
+                    if(ext STREQUAL ".h" OR ext STREQUAL ".hpp")
+                        message(STATUS "${indent_str}│   ├── ${file_name} (header)")
+                    else()
+                        message(STATUS "${indent_str}│   ├── ${file_name}")
+                    endif()
+                endif()
+            endforeach()
+        endif()
+    endforeach()
+    message(STATUS "===========================================")
+endfunction()
+
+# 函数：验证包含目录的有效性
+function(validate_include_dirs)
+    message(STATUS "=== Validating STORE_INCLUDE_DIRS ===")
+    
+    set(valid_dirs "")
+    set(invalid_dirs "")
+    
+    foreach(dir ${STORE_INCLUDE_DIRS})
+        if(EXISTS ${dir} AND IS_DIRECTORY ${dir})
+            list(APPEND valid_dirs ${dir})
+            
+            # 检查是否包含头文件
+            file(GLOB header_files "${dir}/*.h" "${dir}/*.hpp")
+            list(LENGTH header_files header_count)
+            
+            if(header_count GREATER 0)
+                message(STATUS "✓ ${dir} (${header_count} headers)")
+            else()
+                message(STATUS "✓ ${dir} (no headers)")
+            endif()
+        else()
+            list(APPEND invalid_dirs ${dir})
+            message(WARNING "✗ ${dir} (invalid directory)")
+        endif()
+    endforeach()
+    
+    list(LENGTH valid_dirs valid_count)
+    list(LENGTH invalid_dirs invalid_count)
+    
+    message(STATUS "Validation results:")
+    message(STATUS "  Valid directories: ${valid_count}")
+    message(STATUS "  Invalid directories: ${invalid_count}")
+    message(STATUS "======================================")
+    
+    # 如果有无效目录，更新STORE_INCLUDE_DIRS
+    if(invalid_count GREATER 0)
+        set(STORE_INCLUDE_DIRS ${valid_dirs} PARENT_SCOPE)
+        message(WARNING "Removed ${invalid_count} invalid directories from STORE_INCLUDE_DIRS")
+    endif()
+endfunction()
+
+# ========== 使用示例 ==========
+
+# 打印基本信息
+print_include_dirs()
+
+# 可选：打印树状结构
+option(PRINT_STORE_DIR_TREE "Print directory tree structure" OFF)
+if(PRINT_STORE_DIR_TREE)
+    print_include_dir_tree()
+endif()
+
+# 可选：打印目录内容
+option(PRINT_STORE_DIR_CONTENTS "Print directory contents" OFF)
+if(PRINT_STORE_DIR_CONTENTS)
+    set(PRINT_DIR_CONTENTS ON)
+    print_include_dir_tree()
+endif()
 
 ```
 
