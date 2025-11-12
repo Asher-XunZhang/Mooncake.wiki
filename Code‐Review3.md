@@ -1,26 +1,21 @@
 ```text
-# 自动发现所有包含头文件的目录
-file(GLOB_RECURSE ALL_HEADER_DIRS 
+# 自动发现mooncake-store的所有包含目录
+file(GLOB_RECURSE MOONCAKE_STORE_HEADER_DIRS 
     LIST_DIRECTORIES true
-    ${CMAKE_CURRENT_SOURCE_DIR}/include/*)
+    ${CMAKE_SOURCE_DIR}/mooncake-store/include/*)
 
-# 过滤出目录（非文件），并去重
-set(INCLUDE_DIRS "")
-foreach(dir ${ALL_HEADER_DIRS})
+# 过滤出目录并去重
+set(STORE_INCLUDE_DIRS "")
+foreach(dir ${MOONCAKE_STORE_HEADER_DIRS})
     if(IS_DIRECTORY ${dir})
-        list(APPEND INCLUDE_DIRS ${dir})
+        list(APPEND STORE_INCLUDE_DIRS ${dir})
     endif()
 endforeach()
-list(REMOVE_DUPLICATES INCLUDE_DIRS)
+list(REMOVE_DUPLICATES STORE_INCLUDE_DIRS)
 
-# 创建可执行文件
-add_executable(mooncake_conductor ${CONDUCTOR_SOURCES})
+# 确保包含根目录
+list(APPEND STORE_INCLUDE_DIRS ${CMAKE_SOURCE_DIR}/mooncake-store/include)
 
-# 添加所有包含目录
-target_include_directories(mooncake_conductor PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/include
-    ${INCLUDE_DIRS}
-)
 ```
 
 ```c++
