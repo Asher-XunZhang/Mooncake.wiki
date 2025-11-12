@@ -1,20 +1,14 @@
 ```text
-# 自动发现mooncake-store的所有包含目录
-file(GLOB_RECURSE MOONCAKE_STORE_HEADER_DIRS 
-    LIST_DIRECTORIES true
-    ${CMAKE_SOURCE_DIR}/mooncake-store/include/*)
-
-# 过滤出目录并去重
-set(STORE_INCLUDE_DIRS "")
-foreach(dir ${MOONCAKE_STORE_HEADER_DIRS})
-    if(IS_DIRECTORY ${dir})
-        list(APPEND STORE_INCLUDE_DIRS ${dir})
-    endif()
-endforeach()
-list(REMOVE_DUPLICATES STORE_INCLUDE_DIRS)
-
-# 确保包含根目录
-list(APPEND STORE_INCLUDE_DIRS ${CMAKE_SOURCE_DIR}/mooncake-store/include)
+target_include_directories(mooncake_conductor PRIVATE
+    ${CMAKE_SOURCE_DIR}/mooncake-store/include                                # rpc_types.h
+    ${CMAKE_SOURCE_DIR}/mooncake-store/include/cachelib_memory_allocator/include     # Likely.h
+    ${CMAKE_SOURCE_DIR}/mooncake-store/include/cachelib_memory_allocator/fake_include # folly头文件
+    ${CMAKE_SOURCE_DIR}/mooncake-store/include/cachelib_memory_allocator             # Slab.h
+    ${CMAKE_SOURCE_DIR}/mooncake-store/include/cachelib_memory_allocator/common      # 工具头文件
+    ${CMAKE_SOURCE_DIR}/mooncake-store/include/hf3fs                         # hf3fs.h
+    ${CMAKE_SOURCE_DIR}/mooncake-store/include/offset_allocator               # offset_allocator.hpp
+    ${CMAKE_SOURCE_DIR}/mooncake-store/include/utils                         # 工具头文件
+)
 
 ```
 
