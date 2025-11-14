@@ -1,3 +1,4 @@
+```python
 from typing import Any, NewType
 from collections.abc import Callable, Sequence
 
@@ -115,3 +116,5 @@ if __name__ == "__main__":
     for each in block_hashes:
         hex_hash = binascii.hexlify(each).decode('ascii')
         print(f"哈希结果 (十六进制): {hex_hash}")
+
+```
