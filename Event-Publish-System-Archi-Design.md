@@ -871,9 +871,7 @@ classDiagram
     }
     
     KVCacheEvent <|-- BlockStoreEvent
-    KVCacheEvent <|-- BlockAddEvent
-    KVCacheEvent <|-- BlockRemoveEvent
-    KVCacheEvent <|-- BlockMoveEvent
+    KVCacheEvent <|-- BlockUpdateEvent
     KVCacheEvent <|-- RemoveAllEvent
     
     %% 核心组件
