@@ -865,9 +865,8 @@ classDiagram
     %% 事件类层次
     class KVCacheEvent {
         <<interface>>
-        +pack(msgpack::packer) void
+        +pack(msgpack::packer~msgpack::sbuffer~) void
         +type_tag() string_view
-        +serialize() string
     }
     
     KVCacheEvent <|-- BlockStoreEvent
@@ -875,65 +874,61 @@ classDiagram
     KVCacheEvent <|-- RemoveAllEvent
     
     %% 核心组件
-    class EventProducer {
-        +publish(EventType, args) future~bool~
-        +publish_async(EventPtr) future~bool~
-        +get_stats() Stats
+    class KVEventProducer {
+        -shared_ptr~KVEventQueue~ event_queue_
+        -unique_ptr~ThreadPool~ enqueue_pool_ : enqueue worker(1)
+        
+        +publish~Event, Args...~(args) future~bool~
+        +publish_event_async(KVEventPtr) future~bool~
+        +shutdown() void
     }
     
-    class ZmqEventPublisher {
-        +start() bool
-        +stop() void
-        +set_event_callback(callback) void
-        +get_stats() Stats
+    class KVEventConsumer {
+        -zmq::context_t context_
+        -shared_ptr~KVEventQueue~ event_queue_
+        -jthread publisher_thread_
+        
+        +KVEventConsumer(shared_ptr~KVEventQueue~, Config)
+        +shutdown() void
+        +is_running() bool
     }
     
     class ThreadSafeQueue~T~ {
-        +push(T) bool
-        +pop() optional~T~
-        +pop_batch(size, timeout) vector~T~
+        <<alias KVEventQueue>>
     }
     
     %% 外观类
-    class EventSystem {
-        +start() bool
-        +stop() void
-        +publish(EventType, args) future~bool~
-        +publish_block_store(key, replicas, info) future~bool~
-        +publish_block_add(key, replica) future~bool~
-        +publish_block_remove(key, replica_id) future~bool~
-        +publish_block_move(key, src, dst) future~bool~
-        +publish_remove_all() future~bool~
-        +get_system_stats() SystemStats
+    class KVEventSystem {
+        -shared_ptr~KVEventQueue~ event_queue_
+        
+        +KVEventSystem(const KVEventPublisherConfig&)
+        +~KVEventSystem()
+        +shutdown() void
+        +is_running() bool
+        +publish~Event, Args...~(args) future~bool~
     }
     
-    %% 配置类
-    class EventSystemConfig {
-        +endpoint: string
-        +queue_capacity: size_t
-        +max_batch_size: size_t
-        +auto_start: bool
+    %% 配置与事件类
+    class KVEventPublisherConfig {
     }
-    
-    %% 统计类
-    class EventProducer.Stats
-    class ZmqEventPublisher.Stats
-    class EventSystem.SystemStats
+    class StoreEventInfo {
+    }
+    class EventBatch {
+        +serialize() msgpack::sbuffer
+    }
     
     %% 关系
-    EventSystem --> EventSystemConfig : 使用
-    EventSystem --> EventProducer : 包含
-    EventSystem --> ZmqEventPublisher : 包含
-    EventSystem --> ThreadSafeQueue~EventPtr~ : 包含
+    KVEventSystem --> KVEventPublisherConfig : 读取
+    KVEventSystem --> KVEventProducer : 包含
+    KVEventSystem --> KVEventConsumer : 包含
+    KVEventSystem --> ThreadSafeQueue~KVEventPtr~ : 包含
     
-    EventProducer --> ThreadSafeQueue~EventPtr~ : 写入
-    ZmqEventPublisher --> ThreadSafeQueue~EventPtr~ : 读取
+    KVEventProducer --> ThreadSafeQueue~KVEventPtr~ : 入队
+    KVEventConsumer --> ThreadSafeQueue~KVEventPtr~ : 出队
     
-    EventProducer.Stats <.. EventProducer : 返回
-    ZmqEventPublisher.Stats <.. ZmqEventPublisher : 返回
-    EventSystem.SystemStats <.. EventSystem : 返回
-    
-    KVCacheEvent --> EventProducer : 创建
+    KVEventProducer --> KVCacheEvent : 创建
+    BlockStoreEvent --> StoreEventInfo : 包含
+    KVCacheEvent <.. EventBatch : 聚合
 ```
 
 ##### 数据流与组件间交互
