@@ -64,3 +64,66 @@ flowchart LR
     class CacheAwareScheduler,LoadBalanceScheduler,OtherSchedulers scheduler
     class ExternalComponents external
 ```
+
+
+```mermaid
+flowchart TD
+	MasterService --> B{enable_kv_event_publish?}
+    B -->|是/初始化| KVEventSystem
+    B -->|否| 跳过事件发布
+    
+    KVEventSystem --> C[配置验证]
+    C -->|初始化| KVEventQueue
+    C -->|初始化| KVEventProducer
+    C -->|初始化| KVEventConsumer
+    
+    subgraph 事件触发
+        PutEnd --> BlockStoreEvent
+        PutEnd_PutRevoke[PutEnd/PutRevoke] --> BlockUpdateEvent
+        RemoveAll --> RemoveAllEvent
+        BatchReplicaClear --> BlockUpdateEvent
+        ClearInvalidHandles --> BlockUpdateEvent
+    end
+    
+    MasterService --> 事件触发
+    
+    BlockStoreEvent --> KVEventSystem
+    BlockUpdateEvent --> KVEventSystem
+    RemoveAllEvent --> KVEventSystem
+    
+    subgraph KVEventProducer
+        事件创建
+        subgraph 线程池异步处理
+        	入队
+        	重试机制
+        	
+        	入队 --> 重试机制
+        	重试机制 --> 入队
+        end
+        事件创建 --> 线程池异步处理
+    end
+    
+    subgraph KVEventConsumer
+    	事件回放处理
+        批量事件
+        消息序列化
+        subgraph 网络传输
+        	ZeroMQ智能绑定
+            N[ZeroMQ PUB]
+            O[事件回放通道]
+            P[外部订阅者]
+            Q[新订阅者]
+        end
+    end
+    
+    KVEventSystem --> KVEventProducer
+    KVEventProducer -->|异步入队| KVEventQueue
+    KVEventConsumer -->|批量消费| KVEventQueue
+
+    批量事件 --> 消息序列化
+    消息序列化 --> N
+    N --> P
+    
+    事件回放处理 --> O
+    O --> Q
+```
