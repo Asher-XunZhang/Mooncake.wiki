@@ -5,12 +5,12 @@
 - 缺乏完整的视图用于调试和分析。
 
 > 相关RFC：
-> https://github.com/kvcache-ai/Mooncake/issues/1403
-> https://github.com/kvcache-ai/Mooncake/issues/977
+> - https://github.com/kvcache-ai/Mooncake/issues/1403
+> - https://github.com/kvcache-ai/Mooncake/issues/977
 >
 > 相关PR：
-> https://github.com/kvcache-ai/Mooncake/pull/1251
-> https://github.com/kvcache-ai/Mooncake/pull/1248
+> - https://github.com/kvcache-ai/Mooncake/pull/1251
+> - https://github.com/kvcache-ai/Mooncake/pull/1248
 
 ## 目标：建立全局缓存视图
 本解决方案旨在：
