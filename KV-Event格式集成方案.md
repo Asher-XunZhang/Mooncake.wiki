@@ -1,90 +1,243 @@
-# KV Event格式集成方案
+## 动机：解决信息不连续问题
+目前系统存在独立的KV缓存孤岛：推理引擎在本地管理缓存，而如Mooncake等分布式存储系统在远程管理。这导致：
+- 调度器无法准确识别缓存位置，造成资源浪费。
+- 系统无法全局优化缓存利用率。
+- 缺乏完整的视图用于调试和分析。
 
-## 背景：Cache-Aware Scheduler
+> 相关RFC：
+> https://github.com/kvcache-ai/Mooncake/issues/1403
+> https://github.com/kvcache-ai/Mooncake/issues/977
+>
+> 相关PR：
+> https://github.com/kvcache-ai/Mooncake/pull/1251
+> https://github.com/kvcache-ai/Mooncake/pull/1248
 
-在以往的传统路由中，仅对Cache-Aware采用了模糊处理策略，即假设目标节点会一直存有已下发的请求所计算出来的KV Cache。而传统路由中的Cache-Aware scheduler有两个非常明显痛点：
+## 目标：建立全局缓存视图
+本解决方案旨在：
+- 构建统一索引，连接推理侧的`block_hash`与存储侧的`mooncake_key`。
+- 为调度器提供准确的缓存位置信息。
+- 支持未来的优化特性（如预取和智能副本放置）。
+- 保持组件间解耦，确保系统可维护性。
 
-- **显存有限**：导致Cache的驱逐是非常高频的事，在生产环境下的准确性低
-- **外接池化为分布式存储**：如Mooncake为分布式存储，则对单个KV Cache来说，它的计算单元并不一定为存储单元
+## 背景：缓存感知调度器
+
+传统路由对缓存感知性进行模糊处理，假设目标节点始终持有为调度请求计算的KV缓存。这导致两个痛点：
+
+*   **显存有限**：导致缓存频繁被逐出，在生产环境中准确率低。
+*   **分布式存储的外部池化**：在Mooncake等分布式存储系统中，KV缓存的计算单元和存储单元可能分离，且不一定唯一。
 
 ## 进展：引入`KV Event`机制
 
-- **KV Event 定义**：LLM 推理过程中，与 KV Cache 操作相关的结构化事件记录，主要包括Store、Eviction。可以用于跟踪缓存状态变化，监控缓存效率、优化调度决策等。
-- **KV Event 背景**：
-  - 最早由NVIDIA Dynamo提出并合入至vllm社区：[RFC\][[KVBlocks and Metrics Publishing In Inference Frameworks](https://github.com/vllm-project/vllm/issues/16669#top)](https://github.com/vllm-project/vllm/issues/16669#top)，[PR\][[add support for kv event publishing](https://github.com/vllm-project/vllm/pull/16750)](https://github.com/vllm-project/vllm/pull/16750)，以及Dynamo社区：[PR\][[add KV Event Publishing to vLLM v1](https://github.com/ai-dynamo/dynamo/pull/1181)](https://github.com/ai-dynamo/dynamo/pull/1181)
-  - vllm社区中展开了关于kv event api的标准的讨论：[[KV-Cache Interoperability API Standardization](https://github.com/vllm-project/vllm/issues/20492)](https://github.com/vllm-project/vllm/issues/20492)
-  - sglang社区紧随其后: [[Add KV events publishing](https://github.com/sgl-project/sglang/pull/6098)](https://github.com/sgl-project/sglang/pull/6098)
-  - llm-d也基于kv-event实现了indexer：[[vLLM GPU KV-Cache Based Indexing](https://github.com/llm-d/llm-d-kv-cache/issues/36)](https://github.com/llm-d/llm-d-kv-cache/issues/36)
-  - LMcache 支持了 kv event发布：[[Add KV event generation](https://github.com/LMCache/LMCache/pull/1959)](https://github.com/LMCache/LMCache/pull/1959)、[[Add KV events to KV Connectors](https://github.com/vllm-project/vllm/pull/28309)](https://github.com/vllm-project/vllm/pull/28309)
+*   **KV Event定义**：在LLM推理过程中与KV缓存操作相关的结构化事件记录，主要包括存储和逐出。用于追踪缓存状态变更、监控效率及优化调度。
+*   **KV Event背景**：
+    *   由NVIDIA Dynamo提出并合入vllm社区：https://github.com/vllm-project/vllm/issues/16669#top, https://github.com/vllm-project/vllm/pull/16750，以及Dynamo社区：https://github.com/ai-dynamo/dynamo/pull/1181
+    *   vllm社区API标准化讨论：https://github.com/vllm-project/vllm/issues/20492
+    *   sglang社区：https://github.com/sgl-project/sglang/pull/6098
+    *   llm-d基于`KV Event`实现了`indexer`：https://github.com/llm-d/llm-d-kv-cache/issues/36
+    *   LMcache支持`KV Event`发布：https://github.com/LMCache/LMCache/pull/1959, https://github.com/vllm-project/vllm/pull/28309
 
+## 差异：Mooncake与推理引擎侧的KV缓存
 
+*   **区别**：
+    *   **Mooncake**：需要上报数据面信息，即`KV Cache`所有副本的全局位置。
+    *   **推理引擎侧**：为Prefix Cache阶段生成`KV Event`，即节点本地信息及`tokenid`/`parent hash`/`dp rank`等数据。
 
-## 分析：Mooncake与推理引擎侧的KV Cache整合
+*   **分析**：当前`indexer`需要整合两侧信息，但：
+    *   推理引擎上报的KVEvent不包含`mooncake_key`。
+    *   Mooncake接口**不传输或存储**`KV cache`之外的额外信息。
+    *   indexer进行查询需要一个全局唯一键。
+    *   推理引擎侧的唯 一键是`block_hash`，而Mooncake侧是`mooncake key`。
+    *   `mooncake key`由`block hash`计算得出，因此依赖于它，反之则不成立。
 
-- **分布式存储**：需要汇报的信息为mooncake的数据面信息，即所需的`kv cache`所有副本所在的全局位置
-- **信息**：由于当前indexer需要整合mooncake和推理引擎侧，但：
-  - 推理引擎上报的KVEvent不包含除了推理引擎本身计算出来的数据以外的其它信息（即`mooncake_key`），所以indexer需要一个索引，即block_hash
-  - mooncake本身接口调用以及实际数据面，并不传递和存储除了`kv cache`外的其它信息
+*   **结论**：选择`block hash`作为`indexer`索引。
 
+## 解决方案：处理额外信息
 
+由于涉及KV缓存的所有行为包括：`Store`（存储/创建/产生）、`Remove`（删除），在Mooncake中还有额外的`Move`（迁移）和`Copy`（冷热数据机制下的复制行为），可以简化为：`Update`（其他变更行为）。另外分离出`Remove All`事件以减少数据传输。
 
-## 解决：处理额外信息
+**核心设计**：对于同一个`KV Cache`，其他事件必然在首次`Store`之后发生。因此，只需要在新的`KV Cache`首次创建时，将额外信息上报给`indexer`即可。
 
-由于KV Cache发生的所有行为包含：`Store`(存储/创建/产生)、`Remove`(删除)，在Mooncake中还有新增的`Move`(迁移)、`Copy`(冷热数据机制下的拷贝行为)，故可以简单统一为：`Update`(其它变更行为)，再将`Remove All`事件单独拆出(减少数据传输情况)
+考虑到**不同的上报主体**，提出两种方案：
 
-对于整合，可以发现indexer中的数据结构需要全局唯一key来进行查询，而推理引擎侧提供的为`block_hash`，mooncake提供的为`mooncake_key`，
-
-**核心设计**：对于同一个`KV Cache`来说，其它`KV Event`一定发生在存储行为之后，即单独再拆出`Store`事件。所以仅需在第一次产生新的`KV Cache`时，向`indexer`汇报额外信息
-
-而考虑不同的上报主体，则可以设计出以下两种方案：
-
-### 方案一. mooncake 上报（当前PR实现方案）
+### 方案一. Mooncake上报：额外信息透传（当前PR实现方案）
 
 ```mermaid
 sequenceDiagram
-    participant 推理引擎 as 推理引擎
-    participant Mooncake as Mooncake (KV Event Publisher)
-    participant Indexer as Indexer
+    participant Inference_Engine as 推理引擎
+    participant Connector as 连接器
+    participant Mooncake as Mooncake
+    participant Indexer as 索引器
 
-    Note over 推理引擎, Mooncake: 首次KV Cache存储事件
-    推理引擎->>Mooncake: 1. put行为(透传block_hash)
-    activate Mooncake
-    Mooncake->>Indexer: 2. 上报KV Event (含block_hash与mooncake_key)
-    deactivate Mooncake
-    推理引擎->>Indexer: 3. 上报Prefix Cache的KV Event (含block_hash)
-    activate Indexer
-    Indexer->>Indexer: 4. 通过block_hash绑定mooncake_key
-    deactivate Indexer
-
-    Note over Mooncake, Indexer: 后续KV Event（如Remove/Move/Copy）
-    Mooncake->>Indexer: 5. 直接通过mooncake_key上报事件
-    activate Indexer
-    Indexer->>Indexer: 6. 通过mooncake_key匹配并更新状态
-    deactivate Indexer
+	Inference_Engine->>Indexer: 上报推理引擎KV Event（包含block hash）
+    alt Mooncake 存储事件
+        Inference_Engine->>Connector: 1. 触发Mooncake put操作
+        Connector->>Mooncake: 2. 透传block hash等
+        activate Mooncake
+        Mooncake->>Indexer: 3. [PutEnd] 上报KV Event（mooncake key, replicas pos, block hash）
+        deactivate Mooncake
+        activate Indexer
+        Indexer->>Indexer: 4. 通过block_hash绑定mooncake_key
+        deactivate Indexer
+    else Mooncake 其他事件
+        Mooncake->>Indexer: 1. 直接通过mooncake_key上报事件
+        activate Indexer
+        Indexer->>Indexer: 2. 通过mooncake_key匹配并更新状态
+        deactivate Indexer
+    end
 ```
 
+*   **流程**：
+    *   当推理引擎触发Mooncake `put`时，透传`block hash`等信息。
+    *   Mooncake的`KV Event Publisher`将信息发送给`indexer`。
+    *   `indexer`根据双方上报的`block hash`整合信息，绑定`mooncake key`。
+    *   同一`KV Cache`的后续事件，在`indexer`中直接通过`mooncake key`匹配。
 
+*   **优点**：逻辑简单，与其他组件独立。维护仅需修改推理引擎接口和Mooncake仓库。
 
-- **流程**：
-  - 在推理引擎侧调用mooncake的`put`行为时，透传如`block_hash`等一系列所需的字段，再由Mooncake中的`KV Event Publisher`进行透传
-  - indexer中通过推理引擎侧和Mooncake侧双方上报的`block_hash`进行统一整合，并绑定`mooncake_key`到它对应的`block_hash`中
-  - 对于同一个`KV Cache`在Mooncake中的所有其它后继`KV Event`直接根据`mooncake key`在indexer中进行匹配即可
-- **优势**：
-  - **逻辑简单，不依赖其它组件**：所有与Mooncake相关的数据均由Mooncake的`KV Event Publisher`上报，后继维护仅需在推理引擎中的接口调用处和`Mooncake`仓内完成
-- **劣势**：
-  - **暴露给python的大量api需增加一个可选参数**：mooncake侧所有有关`put`行为的api都需要从client->master逐层修改
-  - **通信开销增加**：需传递额外信息给mooncake，增加了通信开销
+*   **缺点**：需为所有与Mooncake `put`相关的Python API增加可选参数，增加通信开销。
 
-### 方案二 connecter 上报
+*   **Mooncake中的事件设计**：
+    *   事件结构设计：
 
-> 参考[[Add KV events to KV Connectors](https://github.com/vllm-project/vllm/pull/28309)](https://github.com/vllm-project/vllm/pull/28309)中的思路
+        ```cpp
+        BlockStoreEvent {
+            "BlockStoreEvent", // 事件类型标识符，字符串类型
 
-- **流程**：
-  - 添加`mooncake kv event`，在原来的`kv event`的基础上增加一个用于标记`mooncake key`的字段（通过继承）
-  - 在触发`mooncake`的`put`行为时，通过`connector`直接上报额外信息，并在`indexer`中通过`block hash`整合
-  - 对于同一个`KV Cache`在Mooncake中的所有`KV Event`直接根据`mooncake key`在indexer中进行匹配即可
-- **优势**：
-  - **无需更改api**：无需对当前mooncake暴露的Python api进行更改
-  - **不引入额外通信开销**：无需传递额外信息给mooncake，减少通信开销
-- **劣势**：
-  - **强依赖推理引擎侧的上报机制**：额外信息由推理引擎上报，稳定性强依赖于推理引擎`kv event`上报机制和mooncake的`kv event`上报机制协同工作
+            // 以下字段存储在分布式池管理平面
+            std::string mooncake_key,
+    	    std::vector<std::string> addr_list, // 记录在std::vector<Replica::Descriptor>中的各副本存储位置
+
+    	    // 以下字段不存储在分布式池管理平面，仅在首次存储事件上报时存在
+    	    std::string model_name,
+    	    uint32_t block_size,
+    	    std::string block_hash,
+    	    std::string parent_block_hash,
+    	    std::vector<uint32_t> token_id,
+        }
+
+        // 包含Mooncake系统内所有操作（副本添加/复制、删除、迁移），仅包含mooncake_key和完整副本位置信息。
+        BlockUpdateEvent {
+            "BlockUpdateEvent",
+    	    mooncake_key,
+    	    std::vector<std::string> addr_list,
+        }
+
+        // 清除Mooncake中所有KVCache的事件
+        RemoveAllEvent {
+    	    "RemoveAllEvent"
+        }
+        ```
+
+    *   **示例**：
+
+        ```cpp
+        // BlockStoreEvent
+        [
+            "BlockStoreEvent", // 事件类型标识符
+            "key_12345",       // mooncake key
+            [                  // 副本位置列表
+                ["memory", "tcp://192.168.1.10:6000"],    // 内存类型位置
+                ["disk", "/data/blocks/block_12345.bin"], // 磁盘类型位置
+            ],
+            "llama2-7b",       // 模型名
+            512,               // 块大小
+            "0x41234125",      // 当前块哈希
+            "0x51512342",      // 父块哈希
+            [1,2,3,4,5]        // Token id列表
+        ]
+
+        // BlockUpdateEvent
+        [
+            "BlockUpdateEvent", // 事件类型标识符
+            "key_12345",       // mooncake key
+            [                  // 副本位置列表
+                ["memory", "tcp://192.168.1.10:6000"],    // 内存类型位置
+            ],
+        ]
+
+        // RemoveAllEvent
+        [
+            "RemoveAllEvent"
+        ]
+        ```
+
+### 方案二. 连接器上报：分层异步传输
+
+> 参考自 https://github.com/vllm-project/vllm/pull/28309 中的概念
+
+```mermaid
+sequenceDiagram
+    participant Inference_Engine as 推理引擎
+    participant Connector as 连接器
+    participant Mooncake as Mooncake
+    participant Indexer as 索引器
+
+	Inference_Engine->>Indexer: 上报推理引擎KV Event（包含block hash）
+	alt Mooncake 存储事件
+        Inference_Engine->>Connector: 1. 触发Mooncake put操作（透传block hash & mooncake key）
+        activate Connector
+        Connector->>Indexer: 2. [PutStart] 上报扩展KV Event（包含block hash & mooncake key）
+        activate Indexer
+        Indexer->>Indexer: 3. 通过block hash整合信息，建立索引,<br>绑定(block hash, mooncake key)
+        deactivate Indexer
+        Connector->>Mooncake: 4. 传输mooncake key和KV Cache
+        deactivate Connector
+        activate Mooncake
+        Mooncake->>Indexer: 5. [PutEnd] 上报KV Event（mooncake_key, replicas_pos）
+        deactivate Mooncake
+
+        activate Indexer
+        Indexer->>Indexer: 6. 通过mooncake_key匹配事件
+        deactivate Indexer
+	else Mooncake 其他事件
+        Mooncake->>Indexer: 1. 直接通过mooncake_key上报事件
+        activate Indexer
+        Indexer->>Indexer: 2. 通过mooncake_key匹配事件
+        deactivate Indexer
+    end
+```
+
+*   **流程**：
+    *   增加一种`mooncake kv event`，其通过继承扩展原始`kv event`，添加一个字段标记`mooncake key`。
+    *   触发Mooncake `put`操作时，`mooncake connector`直接将额外信息上报给`indexer`。
+    *   `indexer`通过`block hash`整合信息，绑定`mooncake key`。
+    *   所有后续事件（包括Mooncake的`PutEnd`和其他事件）都在`indexer`中使用`mooncake key`匹配。
+
+*   **优点**：无需修改Mooncake的Python API，不引入额外通信开销。
+
+*   **缺点**：高度依赖推理引擎和Mooncake事件上报机制的协同，对稳定性和一致性要求高。
+
+*   **Mooncake中的事件设计**：
+    *   事件结构设计：
+
+        ```cpp
+        // 包含Mooncake系统内所有操作（副本存储/创建/产生、添加/复制、删除、迁移），仅包含mooncake_key和完整副本位置信息。
+        BlockUpdateEvent {
+            "BlockUpdateEvent",
+    	    mooncake_key,
+    	    std::vector<std::string> addr_list,
+        }
+
+        // 清除Mooncake中所有KVCache的事件
+        RemoveAllEvent {
+    	    "RemoveAllEvent"
+        }
+        ```
+
+    *   **示例**：
+
+        ```cpp
+        // BlockUpdateEvent
+        [
+            "BlockUpdateEvent", // 事件类型标识符
+            "key_12345",       // mooncake key
+            [                  // 副本位置列表
+                ["memory", "tcp://192.168.1.10:6000"],    // 内存类型位置
+            ],
+        ]
+
+        // RemoveAllEvent
+        [
+            "RemoveAllEvent"
+        ]
+        ```
