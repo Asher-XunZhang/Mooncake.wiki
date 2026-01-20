@@ -30,7 +30,7 @@
 
 *   **KV Event定义**：在LLM推理过程中与KV缓存操作相关的结构化事件记录，主要包括存储和逐出。用于追踪缓存状态变更、监控效率及优化调度。
 *   **KV Event背景**：
-    *   由NVIDIA Dynamo提出并合入vllm社区：https://github.com/vllm-project/vllm/issues/16669#top, https://github.com/vllm-project/vllm/pull/16750，以及Dynamo社区：https://github.com/ai-dynamo/dynamo/pull/1181
+    *   由NVIDIA Dynamo提出并合入vllm社区：https://github.com/vllm-project/vllm/issues/16669#top, https://github.com/vllm-project/vllm/pull/16750, 以及Dynamo社区：https://github.com/ai-dynamo/dynamo/pull/1181
     *   vllm社区API标准化讨论：https://github.com/vllm-project/vllm/issues/20492
     *   sglang社区：https://github.com/sgl-project/sglang/pull/6098
     *   llm-d基于`KV Event`实现了`indexer`：https://github.com/llm-d/llm-d-kv-cache/issues/36
