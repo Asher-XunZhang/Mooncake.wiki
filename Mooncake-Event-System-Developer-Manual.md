@@ -1,242 +1,114 @@
 # Mooncake Event System Developer Manual
-
-
-
-
 ## 1. System Overview
-
-
-
-
 KVEventSystem is an asynchronous event processing system based on the publish-subscribe pattern. It encapsulates the complex logic of event publishing, consumption, and queue management using the Facade Pattern, providing a concise and unified interface for upper-layer applications.
-
-
-
 
 ### 1.1 Core Features
 
-
-
-
 - **Asynchronous Event Publishing**: Supports publishing various types of events in a non-blocking manner.
-
 - **Batch Processing**: Automatically batches and merges events to optimize network transmission efficiency.
-
 - **Reliable Transmission**: Built-in retry mechanisms and queue buffering ensure no event loss.
-
 - **Real-time Monitoring**: Provides detailed runtime statistical information.
-
 - **Flexible Configuration**: Performance and reliability can be adjusted through configuration parameters.
 
-
-
-
 ### 1.2 Architecture Design
-
-
-
-
 #### 1.2.1 Architecture Logic Diagram
 
-
-
-
 ```mermaid
-
 graph TD
-
     ApplicationLayer -->|invoke interface<br>publish KVEvent| KVEventProducer
-
     IR[indexer/router]
-
     
-
     subgraph KVEventSystem
-
         KVEventProducer -->|enqueue| KVEventQueue
-
         KVEventQueue -->|dequeue| KVEventConsumer
-
         subgraph KVEventConsumer
-
             ZMQ
-
         end
-
     end
-
     ZMQ -->|event batch serialization<br>ZMQ network transmission| IR
-
 ```
-
-
-
 
 #### 1.2.2 Class Relationship Diagram
 
-
-
-
 ```mermaid
-
 classDiagram
-
     %% Event Class Hierarchy
-
     class KVCacheEvent {
-
         <<interface>>
-
         +pack(msgpack::packer~msgpack::sbuffer~) void
-
         +type_tag() string_view
-
     }
-
     
-
     KVCacheEvent <|-- BlockStoreEvent
-
     KVCacheEvent <|-- BlockUpdateEvent
-
     KVCacheEvent <|-- RemoveAllEvent
-
     
-
     %% Core Components
-
     class KVEventProducer {
-
         -shared_ptr~KVEventQueue~ event_queue_
-
         -unique_ptr~ThreadPool~ enqueue_pool_ : enqueue worker(1)
-
         
-
         +publish~Event, Args...~(args) future~bool~
-
         +publish_event_async(KVEventPtr) future~bool~
-
         +shutdown() void
-
     }
-
     
-
     class KVEventConsumer {
-
         -zmq::context_t context_
-
         -shared_ptr~KVEventQueue~ event_queue_
-
         -jthread publisher_thread_
-
         
-
         +KVEventConsumer(shared_ptr~KVEventQueue~, Config)
-
         +shutdown() void
-
         +is_running() bool
-
     }
-
     
-
     class ThreadSafeQueue~T~ {
-
         <<alias KVEventQueue>>
-
     }
-
     
-
     %% Facade Class
-
     class KVEventSystem {
-
         -shared_ptr~KVEventQueue~ event_queue_
-
         
-
         +KVEventSystem(const KVEventPublisherConfig&)
-
         +~KVEventSystem()
-
         +shutdown() void
-
         +is_running() bool
-
         +publish~Event, Args...~(args) future~bool~
-
     }
-
     
-
     %% Configuration and Event Classes
-
     class KVEventPublisherConfig {
-
     }
-
     class StoreEventInfo {
-
     }
-
     class EventBatch {
-
         +serialize() msgpack::sbuffer
-
     }
-
     
-
     %% Relationships
-
     KVEventSystem --> KVEventPublisherConfig : reads
-
     KVEventSystem --> KVEventProducer : contains
-
     KVEventSystem --> KVEventConsumer : contains
-
     KVEventSystem --> ThreadSafeQueue~KVEventPtr~ : contains
-
     
-
     KVEventProducer --> ThreadSafeQueue~KVEventPtr~ : enqueues
-
     KVEventConsumer --> ThreadSafeQueue~KVEventPtr~ : dequeues
-
     
-
     KVEventProducer --> KVCacheEvent : creates
-
     BlockStoreEvent --> StoreEventInfo : contains
-
     KVCacheEvent <.. EventBatch : aggregates
-
     EventBatch <.. KVEventConsumer : serialize & publish
-
 ```
-
-
-
 
 #### 1.2.3 Data Flow Sequence Diagram
 
-
-
-
 ```mermaid
-
 sequenceDiagram
-
     participant App as Application
-
     participant ES as KVEventSystem
-
     participant EP as KVEventProducer
-
     participant TSQ as ThreadSafeQueue
     participant ZMQ as KVEventConsumer
     participant Network as ZeroMQNetwork
