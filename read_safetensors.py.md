@@ -1,3 +1,4 @@
+```python
 #!/usr/bin/env python3
 """
 safetensors文件查看工具
@@ -1528,3 +1529,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+```
