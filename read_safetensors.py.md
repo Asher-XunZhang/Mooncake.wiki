@@ -1,7 +1,7 @@
 ```python
 #!/usr/bin/env python3
 """
-safetensors文件查看工具 - 修复版
+safetensors文件查看工具
 """
 
 import argparse
@@ -13,6 +13,7 @@ import time
 import gc
 import warnings
 import threading
+import hashlib
 from pathlib import Path
 from typing import List, Optional, Tuple, Union, Dict, Any, Set, Iterator, Pattern
 from collections import defaultdict
@@ -24,8 +25,9 @@ from contextlib import contextmanager
 try:
     from safetensors import safe_open, SafetensorError
     import torch
+    from tqdm import tqdm
 except ImportError:
-    print("错误: 需要安装必要的库。请运行: pip install safetensors torch")
+    print("错误: 需要安装必要的库。请运行: pip install safetensors torch tqdm")
     sys.exit(1)
 
 # ============================================================================
@@ -39,7 +41,6 @@ DEFAULT_VALUE_LIMIT = 5
 PRINT_BATCH_SIZE = 50
 CACHE_SIZE = 256
 MAX_WORKERS = 4
-SAMPLE_SIZE_LARGE = 10000
 CHUNK_SIZE = 1024 * 1024
 ZERO_CHECK_CHUNK_SIZE = 100000  # 零值检查的分块大小
 
@@ -115,260 +116,275 @@ class CacheSystem:
         }
 
 # ============================================================================
-# 批量处理器
+# 零值检查工具类
 # ============================================================================
 
-class BatchProcessor:
-    """批量处理器"""
+class ZeroValueChecker:
+    """零值检查工具类"""
     
     @staticmethod
-    def process_in_batches(items: List[Any], batch_size: int) -> Iterator[List[Any]]:
-        """将项目分批处理"""
-        for i in range(0, len(items), batch_size):
-            yield items[i:i + batch_size]
-    
-    @staticmethod
-    def print_batch(lines: List[str]):
-        """打印一批行"""
-        for line in lines:
-            print(line)
-
-# ============================================================================
-# 键匹配器
-# ============================================================================
-
-class KeyMatcher:
-    """键匹配器"""
-    
-    @staticmethod
-    def match_many(patterns: List[str], keys: List[str], exact_match: bool = False) -> List[str]:
-        """匹配多个模式"""
-        if not patterns:
-            return keys
+    def is_zero_tensor(tensor, threshold: float = 0.0) -> bool:
+        """
+        检查张量是否全为零（在阈值内）
         
-        matched_keys = set()
-        
-        for pattern in patterns:
-            if exact_match:
-                # 精确匹配
-                if pattern in keys:
-                    matched_keys.add(pattern)
-            else:
-                # 通配符匹配
-                for key in keys:
-                    if fnmatch.fnmatch(key, pattern):
-                        matched_keys.add(key)
-        
-        return sorted(matched_keys)
-
-# ============================================================================
-# 张量转换工具
-# ============================================================================
-
-class TensorConverter:
-    """张量转换工具"""
-    
-    _conversion_cache = CacheSystem(maxsize=2048)
-    
-    @staticmethod
-    def to_numpy(tensor) -> np.ndarray:
-        """张量转换"""
-        cache_key = (id(tensor), getattr(tensor, 'dtype', None), 
-                    getattr(tensor, 'shape', None))
-        
-        cached = TensorConverter._conversion_cache.get(cache_key)
-        if cached is not None:
-            return cached
-        
-        try:
-            if hasattr(tensor, 'numpy'):
-                if tensor.dtype in [torch.bfloat16, torch.float16]:
-                    result = tensor.float().numpy()
-                else:
-                    result = tensor.numpy()
-            elif hasattr(tensor, 'dtype'):
-                if tensor.dtype in [np.float16]:
-                    result = tensor.astype(np.float32)
-                else:
-                    result = tensor
-            else:
-                result = np.array(tensor, dtype=np.float32)
+        参数:
+            tensor: 输入张量
+            threshold: 容差阈值，如果绝对值的最大值小于等于阈值，则认为是零
             
-            TensorConverter._conversion_cache.set(cache_key, result)
-            return result
+        返回:
+            bool: 是否全为零
+        """
+        try:
+            # 尝试使用内置方法进行尽早退出检查
+            if hasattr(tensor, 'numpy'):
+                # 对于PyTorch张量，使用其内置方法
+                if hasattr(tensor, 'abs'):
+                    try:
+                        max_val = tensor.abs().max().item()
+                        return max_val <= threshold
+                    except Exception:
+                        pass
+            
+            tensor_np = TensorConverter.to_numpy(tensor)
+            
+            if tensor_np.size == 0:
+                return True
+            
+            # 分块检查大张量
+            if tensor_np.size > ZERO_CHECK_CHUNK_SIZE:
+                return ZeroValueChecker._is_zero_tensor_chunked(tensor_np, threshold)
+            else:
+                # 小张量直接检查
+                if threshold == 0.0:
+                    return not np.any(tensor_np != 0)
+                else:
+                    return not np.any(np.abs(tensor_np) > threshold)
             
         except Exception as e:
-            print(f"警告: 转换张量到numpy时出错: {e}")
-            return np.array([])
+            print(f"警告: 检查零值时出错: {e}")
+            return False
     
     @staticmethod
-    def clear_cache():
-        """清空转换缓存"""
-        TensorConverter._conversion_cache.clear()
+    def _is_zero_tensor_chunked(tensor_np: np.ndarray, threshold: float = 0.0) -> bool:
+        """分块检查大张量是否全为零"""
+        if threshold == 0.0:
+            for i in range(0, tensor_np.size, ZERO_CHECK_CHUNK_SIZE):
+                chunk = tensor_np.flat[i:i+ZERO_CHECK_CHUNK_SIZE]
+                if np.any(chunk != 0):
+                    return False
+        else:
+            for i in range(0, tensor_np.size, ZERO_CHECK_CHUNK_SIZE):
+                chunk = tensor_np.flat[i:i+ZERO_CHECK_CHUNK_SIZE]
+                if np.any(np.abs(chunk) > threshold):
+                    return False
+        return True
     
     @staticmethod
-    def get_dtype_size(dtype_str: str) -> int:
-        """获取数据类型的字节大小"""
-        dtype_lower = dtype_str.lower()
+    def get_zero_fraction(tensor, threshold: float = 0.0) -> float:
+        """
+        获取张量中零值的比例
         
-        if 'float16' in dtype_lower or 'bfloat16' in dtype_lower:
-            return 2
-        elif 'float32' in dtype_lower:
-            return 4
-        elif 'float64' in dtype_lower or 'double' in dtype_lower:
-            return 8
-        elif 'int8' in dtype_lower or 'uint8' in dtype_lower or 'bool' in dtype_lower:
-            return 1
-        elif 'int16' in dtype_lower or 'uint16' in dtype_lower:
-            return 2
-        elif 'int32' in dtype_lower or 'uint32' in dtype_lower:
-            return 4
-        elif 'int64' in dtype_lower or 'uint64' in dtype_lower:
-            return 8
-        
-        return 4
-
-# ============================================================================
-# 张量统计计算
-# ============================================================================
-
-class TensorStatistics:
-    """张量统计计算"""
-    
-    _stat_cache = CacheSystem(maxsize=1024)
+        参数:
+            tensor: 输入张量
+            threshold: 容差阈值
+            
+        返回:
+            float: 零值比例 (0.0到1.0之间)
+        """
+        try:
+            tensor_np = TensorConverter.to_numpy(tensor)
+            
+            if tensor_np.size == 0:
+                return 1.0
+            
+            # 计算零值数量
+            if threshold == 0.0:
+                zero_count = np.count_nonzero(tensor_np == 0)
+            else:
+                zero_count = np.count_nonzero(np.abs(tensor_np) <= threshold)
+            
+            return zero_count / tensor_np.size
+            
+        except Exception as e:
+            print(f"警告: 计算零值比例时出错: {e}")
+            return 0.0
     
     @staticmethod
-    def calculate(tensor) -> Dict[str, Any]:
-        """统计计算"""
-        cache_key = (id(tensor), getattr(tensor, 'dtype', None), 
-                    getattr(tensor, 'shape', None))
-        
-        cached = TensorStatistics._stat_cache.get(cache_key)
-        if cached is not None:
-            return cached
-        
+    def calculate_deterministic_stats(tensor) -> Dict[str, Any]:
+        """
+        确定性计算统计信息（避免随机抽样）
+        """
         tensor_np = TensorConverter.to_numpy(tensor)
         
         if tensor_np.size == 0:
-            stats = TensorStatistics._create_empty_stats(tensor)
-            TensorStatistics._stat_cache.set(cache_key, stats)
-            return stats
+            return {
+                'shape': tensor.shape if hasattr(tensor, 'shape') else 'unknown',
+                'dtype': str(tensor.dtype) if hasattr(tensor, 'dtype') else 'unknown',
+                'size': 0,
+                'min': 0.0, 'max': 0.0, 'mean': 0.0, 'std': 0.0,
+                'total_memory_mb': 0.0
+            }
         
         try:
-            if tensor_np.size < 1000000:
-                stats = TensorStatistics._calculate_small(tensor, tensor_np)
-            else:
-                stats = TensorStatistics._calculate_large(tensor, tensor_np)
+            shape = tensor.shape
+            dtype_str = str(tensor.dtype)
             
-            TensorStatistics._stat_cache.set(cache_key, stats)
-            return stats
+            # 对于大张量，使用分块计算确定性的统计
+            if tensor_np.size > 1000000:
+                # 分块计算最小值、最大值
+                min_val = np.inf
+                max_val = -np.inf
+                sum_val = 0.0
+                sum_sq_val = 0.0
+                count = 0
+                
+                for i in range(0, tensor_np.size, ZERO_CHECK_CHUNK_SIZE):
+                    chunk = tensor_np.flat[i:i+ZERO_CHECK_CHUNK_SIZE]
+                    chunk_min = np.min(chunk)
+                    chunk_max = np.max(chunk)
+                    chunk_sum = np.sum(chunk)
+                    chunk_sum_sq = np.sum(chunk * chunk)
+                    chunk_count = len(chunk)
+                    
+                    if chunk_min < min_val:
+                        min_val = chunk_min
+                    if chunk_max > max_val:
+                        max_val = chunk_max
+                    
+                    sum_val += chunk_sum
+                    sum_sq_val += chunk_sum_sq
+                    count += chunk_count
+                
+                mean_val = sum_val / count
+                # 使用在线算法计算方差
+                variance = (sum_sq_val / count) - (mean_val * mean_val)
+                std_val = np.sqrt(variance) if variance > 0 else 0.0
+            else:
+                # 小张量直接计算
+                min_val = float(np.min(tensor_np))
+                max_val = float(np.max(tensor_np))
+                mean_val = float(np.mean(tensor_np))
+                std_val = float(np.std(tensor_np))
+            
+            element_size = TensorConverter.get_dtype_size(dtype_str)
+            total_memory_mb = (tensor_np.size * element_size) / (1024 * 1024)
+            
+            return {
+                'shape': shape,
+                'dtype': dtype_str,
+                'size': tensor_np.size,
+                'min': min_val,
+                'max': max_val,
+                'mean': mean_val,
+                'std': std_val,
+                'total_memory_mb': total_memory_mb
+            }
             
         except Exception as e:
             print(f"警告: 计算统计信息时出错: {e}")
-            stats = TensorStatistics._create_error_stats(tensor)
-            TensorStatistics._stat_cache.set(cache_key, stats)
-            return stats
+            return {
+                'shape': tensor.shape if hasattr(tensor, 'shape') else 'unknown',
+                'dtype': str(tensor.dtype) if hasattr(tensor, 'dtype') else 'unknown',
+                'size': 'unknown',
+                'min': 'N/A', 'max': 'N/A', 'mean': 'N/A', 'std': 'N/A',
+                'total_memory_mb': 'N/A'
+            }
     
     @staticmethod
-    def _calculate_small(tensor, tensor_np: np.ndarray) -> Dict[str, Any]:
-        """计算小张量统计"""
-        shape = tensor.shape
-        dtype_str = str(tensor.dtype)
+    def find_zero_keys(file_path: Path, keys: List[str], threshold: float = 0.0, 
+                       show_stats: bool = False, parallel: bool = False) -> Dict[str, Dict[str, Any]]:
+        """
+        查找所有全为零的键
         
-        min_val = float(np.min(tensor_np))
-        max_val = float(np.max(tensor_np))
-        mean_val = float(np.mean(tensor_np))
-        std_val = float(np.std(tensor_np))
+        返回:
+            Dict[str, Dict[str, Any]]: 键名到详细信息的映射
+        """
+        if parallel and len(keys) > 100:
+            return ZeroValueChecker._find_zero_keys_parallel(file_path, keys, threshold, show_stats)
         
-        element_size = TensorConverter.get_dtype_size(dtype_str)
-        total_memory_mb = (tensor_np.size * element_size) / (1024 * 1024)
+        zero_keys = {}
         
-        return {
-            'shape': shape,
-            'dtype': dtype_str,
-            'size': tensor_np.size,
-            'min': min_val,
-            'max': max_val,
-            'mean': mean_val,
-            'std': std_val,
-            'total_memory_mb': total_memory_mb
-        }
+        # 使用独立的文件句柄
+        with safe_open(file_path, framework="pt", device="cpu") as file_handle:
+            for i, key in enumerate(tqdm(keys, desc="串行查找零值键", unit="key"), 1):
+                try:
+                    tensor = file_handle.get_tensor(key)
+                    
+                    if ZeroValueChecker.is_zero_tensor(tensor, threshold):
+                        shape = tensor.shape
+                        dtype_str = str(tensor.dtype)
+                        element_size = TensorConverter.get_dtype_size(dtype_str)
+                        total_memory_mb = (tensor.numel() * element_size) / (1024 * 1024)
+                        
+                        info = {
+                            'shape': shape,
+                            'dtype': dtype_str,
+                            'num_elements': tensor.numel(),
+                            'memory_mb': total_memory_mb,
+                            'zero_fraction': 1.0
+                        }
+                        
+                        if show_stats:
+                            # 使用确定性的统计计算方法
+                            stats = ZeroValueChecker.calculate_deterministic_stats(tensor)
+                            info.update(stats)
+                        
+                        zero_keys[key] = info
+                        
+                except Exception as e:
+                    print(f"警告: 检查键 '{key}' 时出错: {e}")
+        
+        return zero_keys
     
     @staticmethod
-    def _calculate_large(tensor, tensor_np: np.ndarray) -> Dict[str, Any]:
-        """计算大张量统计"""
-        shape = tensor.shape
-        dtype_str = str(tensor.dtype)
+    def _find_zero_keys_parallel(file_path: Path, keys: List[str], threshold: float = 0.0,
+                                show_stats: bool = False) -> Dict[str, Dict[str, Any]]:
+        """并行查找零值键 - 每个线程使用独立的文件句柄"""
+        zero_keys = {}
+        zero_keys_lock = threading.Lock()
         
-        flat = tensor_np.ravel()
-        sample_size = min(SAMPLE_SIZE_LARGE, len(flat))
+        def process_key(key):
+            try:
+                # 每个线程使用独立的文件句柄
+                with safe_open(file_path, framework="pt", device="cpu") as file_handle:
+                    tensor = file_handle.get_tensor(key)
+                    
+                    if ZeroValueChecker.is_zero_tensor(tensor, threshold):
+                        shape = tensor.shape
+                        dtype_str = str(tensor.dtype)
+                        element_size = TensorConverter.get_dtype_size(dtype_str)
+                        total_memory_mb = (tensor.numel() * element_size) / (1024 * 1024)
+                        
+                        info = {
+                            'shape': shape,
+                            'dtype': dtype_str,
+                            'num_elements': tensor.numel(),
+                            'memory_mb': total_memory_mb,
+                            'zero_fraction': 1.0
+                        }
+                        
+                        if show_stats:
+                            # 使用确定性的统计计算方法
+                            stats = ZeroValueChecker.calculate_deterministic_stats(tensor)
+                            info.update(stats)
+                        
+                        with zero_keys_lock:
+                            zero_keys[key] = info
+                            
+            except Exception as e:
+                print(f"警告: 检查键 '{key}' 时出错: {e}")
         
-        if len(flat) > sample_size:
-            sample_idx = np.random.choice(len(flat), sample_size, replace=False)
-            sample = flat[sample_idx]
-        else:
-            sample = flat
+        # 并行处理
+        with ThreadPoolExecutor(max_workers=min(MAX_WORKERS, len(keys))) as executor:
+            futures = {executor.submit(process_key, key): key for key in keys}
+            
+            # 使用tqdm显示进度
+            with tqdm(total=len(keys), desc="并行查找零值键", unit="key") as pbar:
+                for future in as_completed(futures):
+                    future.result()  # 确保异常被捕获
+                    pbar.update(1)
         
-        min_val = float(np.min(sample))
-        max_val = float(np.max(sample))
-        mean_val = float(np.mean(sample))
-        std_val = float(np.std(sample))
-        
-        element_size = TensorConverter.get_dtype_size(dtype_str)
-        total_memory_mb = (tensor_np.size * element_size) / (1024 * 1024)
-        
-        return {
-            'shape': shape,
-            'dtype': dtype_str,
-            'size': tensor_np.size,
-            'min': min_val,
-            'max': max_val,
-            'mean': mean_val,
-            'std': std_val,
-            'total_memory_mb': total_memory_mb,
-            '_note': f'基于{sample_size}个样本的抽样统计'
-        }
-    
-    @staticmethod
-    def _create_empty_stats(tensor) -> Dict[str, Any]:
-        return {
-            'shape': tensor.shape if hasattr(tensor, 'shape') else 'unknown',
-            'dtype': str(tensor.dtype) if hasattr(tensor, 'dtype') else 'unknown',
-            'size': 0,
-            'min': 0.0, 'max': 0.0, 'mean': 0.0, 'std': 0.0,
-            'total_memory_mb': 0.0
-        }
-    
-    @staticmethod
-    def _create_error_stats(tensor) -> Dict[str, Any]:
-        return {
-            'shape': tensor.shape if hasattr(tensor, 'shape') else 'unknown',
-            'dtype': str(tensor.dtype) if hasattr(tensor, 'dtype') else 'unknown',
-            'size': 'unknown',
-            'min': 'N/A', 'max': 'N/A', 'mean': 'N/A', 'std': 'N/A',
-            'total_memory_mb': 'N/A'
-        }
-    
-    @staticmethod
-    def format_statistics(stats: Dict[str, Any]) -> str:
-        """格式化统计信息为字符串"""
-        lines = []
-        lines.append(f"数据类型: {stats['dtype']}")
-        
-        if stats.get('total_memory_mb', 'N/A') != 'N/A':
-            lines.append(f"内存占用: {stats['total_memory_mb']:.2f} MB")
-        
-        if stats['min'] != 'N/A':
-            lines.append(
-                f"数值范围: [{stats['min']:.6f}, {stats['max']:.6f}], "
-                f"平均值: {stats['mean']:.6f}, "
-                f"标准差: {stats['std']:.6f}"
-            )
-        
-        if '_note' in stats:
-            lines.append(f"注: {stats['_note']}")
-        
-        return '\n'.join(lines)
+        return zero_keys
 
 # ============================================================================
 # 范围解析器
@@ -656,744 +672,453 @@ class KeyCompressor:
         return patterns[:100]  # 限制输出数量
     
     @staticmethod
+    def format_compress_level(keys: List[str], compress_level: int = COMPRESS_LEVEL) -> int:
+        """格式化压缩后的键列表"""
+        if compress_level < 0:
+            if len(keys) <= 50:
+                compress_level = 0
+            elif 50 < len(keys) <= 100:
+                compress_level = 1
+            elif 100 < len(keys) <= 200:
+                compress_level = 2
+            else:
+                compress_level = 3
+        return compress_level
+    
+    @staticmethod
     def format_compressed_keys(keys: List[str], compress_level: int = COMPRESS_LEVEL) -> str:
-        """格式化压缩后的键列表为字符串"""
+        """格式化压缩后的键列表"""
         compressed = KeyCompressor.compress_keys(keys, compress_level)
         return '\n'.join(compressed)
 
 # ============================================================================
-# 零值检查工具类
+# 数据结构
 # ============================================================================
 
-class ZeroValueChecker:
-    """零值检查工具类"""
+class KeyCache:
+    """键缓存"""
     
-    _zero_cache = CacheSystem(maxsize=512)
+    def __init__(self):
+        self._keys = []
+        self._key_set = set()
+        self._prefix_index = defaultdict(list)
+        self._key_to_index = {}
+        self._initialized = False
+    
+    def build(self, keys: List[str]):
+        """构建缓存索引"""
+        if self._initialized and len(self._keys) == len(keys):
+            return
+        
+        self._keys = sorted(keys)
+        self._key_set = set(keys)
+        self._prefix_index.clear()
+        self._key_to_index.clear()
+        
+        for idx, key in enumerate(self._keys):
+            self._key_to_index[key] = idx
+            parts = key.split('.')
+            if len(parts) >= 2:
+                prefix = '.'.join(parts[:2])
+                self._prefix_index[prefix].append(idx)
+        
+        self._initialized = True
+    
+    def contains(self, key: str) -> bool:
+        """快速检查键是否存在"""
+        return key in self._key_set
+    
+    def get_keys_by_prefix(self, prefix: str) -> List[str]:
+        """通过前缀快速获取键"""
+        if prefix in self._prefix_index:
+            return [self._keys[idx] for idx in self._prefix_index[prefix]]
+        return []
+    
+    def get_all_keys(self) -> List[str]:
+        """获取所有键"""
+        return self._keys.copy()
+    
+    def binary_search(self, pattern: str) -> List[str]:
+        """二分查找匹配前缀的键"""
+        if not pattern:
+            return []
+        
+        import bisect
+        start = bisect.bisect_left(self._keys, pattern)
+        
+        result = []
+        for i in range(start, min(start + 1000, len(self._keys))):
+            if self._keys[i].startswith(pattern):
+                result.append(self._keys[i])
+            elif not self._keys[i].startswith(pattern[:min(len(pattern), len(self._keys[i]))]):
+                break
+        return result
+
+# ============================================================================
+# 高性能工具类
+# ============================================================================
+
+class FileValidator:
+    """文件验证工具"""
+    
+    _file_cache = CacheSystem(maxsize=100)
     
     @staticmethod
-    def is_zero_tensor(tensor, threshold: float = 0.0) -> bool:
-        """
-        检查张量是否全为零（在阈值内）
+    def validate_file_path(file_path: str) -> Path:
+        """验证文件路径，使用缓存"""
+        path = Path(file_path)
+        cache_key = str(path.absolute())
         
-        参数:
-            tensor: 输入张量
-            threshold: 容差阈值，如果绝对值的最大值小于等于阈值，则认为是零
-            
-        返回:
-            bool: 是否全为零
-        """
+        cached_result = FileValidator._file_cache.get(cache_key)
+        if cached_result is not None:
+            return cached_result
+        
+        if not path.exists():
+            raise FileNotFoundError(f"文件 '{file_path}' 不存在")
+        
+        if not path.is_file():
+            raise ValueError(f"'{file_path}' 不是文件")
+        
+        if path.suffix != '.safetensors':
+            print(f"警告: 文件扩展名不是 '.safetensors'，但将继续尝试读取")
+        
+        FileValidator._file_cache.set(cache_key, path)
+        return path
+
+class TensorConverter:
+    """张量转换工具"""
+    
+    _conversion_cache = CacheSystem(maxsize=2048)
+    
+    @staticmethod
+    def to_numpy(tensor) -> np.ndarray:
+        """张量转换"""
         cache_key = (id(tensor), getattr(tensor, 'dtype', None), 
-                    getattr(tensor, 'shape', None), threshold)
+                    getattr(tensor, 'shape', None))
         
-        cached = ZeroValueChecker._zero_cache.get(cache_key)
+        cached = TensorConverter._conversion_cache.get(cache_key)
         if cached is not None:
             return cached
         
         try:
-            # 尝试使用内置方法进行尽早退出检查
             if hasattr(tensor, 'numpy'):
-                # 对于PyTorch张量，使用其内置方法
-                if hasattr(tensor, 'abs'):
-                    try:
-                        max_val = tensor.abs().max().item()
-                        is_zero = max_val <= threshold
-                        ZeroValueChecker._zero_cache.set(cache_key, is_zero)
-                        return is_zero
-                    except Exception:
-                        pass
-            
-            tensor_np = TensorConverter.to_numpy(tensor)
-            
-            if tensor_np.size == 0:
-                ZeroValueChecker._zero_cache.set(cache_key, True)
-                return True
-            
-            # 分块检查大张量
-            if tensor_np.size > ZERO_CHECK_CHUNK_SIZE:
-                is_zero = ZeroValueChecker._is_zero_tensor_chunked(tensor_np, threshold)
-            else:
-                # 小张量直接检查
-                if threshold == 0.0:
-                    is_zero = not np.any(tensor_np != 0)
+                if tensor.dtype in [torch.bfloat16, torch.float16]:
+                    result = tensor.float().numpy()
                 else:
-                    is_zero = not np.any(np.abs(tensor_np) > threshold)
+                    result = tensor.numpy()
+            elif hasattr(tensor, 'dtype'):
+                if tensor.dtype in [np.float16]:
+                    result = tensor.astype(np.float32)
+                else:
+                    result = tensor
+            else:
+                result = np.array(tensor, dtype=np.float32)
             
-            ZeroValueChecker._zero_cache.set(cache_key, is_zero)
-            return is_zero
+            TensorConverter._conversion_cache.set(cache_key, result)
+            return result
             
         except Exception as e:
-            print(f"警告: 检查零值时出错: {e}")
-            ZeroValueChecker._zero_cache.set(cache_key, False)
-            return False
+            print(f"警告: 转换张量到numpy时出错: {e}")
+            return np.array([])
     
     @staticmethod
-    def _is_zero_tensor_chunked(tensor_np: np.ndarray, threshold: float = 0.0) -> bool:
-        """分块检查大张量是否全为零"""
-        if threshold == 0.0:
-            for i in range(0, tensor_np.size, ZERO_CHECK_CHUNK_SIZE):
-                chunk = tensor_np.flat[i:i+ZERO_CHECK_CHUNK_SIZE]
-                if np.any(chunk != 0):
-                    return False
-        else:
-            for i in range(0, tensor_np.size, ZERO_CHECK_CHUNK_SIZE):
-                chunk = tensor_np.flat[i:i+ZERO_CHECK_CHUNK_SIZE]
-                if np.any(np.abs(chunk) > threshold):
-                    return False
-        return True
+    def clear_cache():
+        """清空转换缓存"""
+        TensorConverter._conversion_cache.clear()
     
     @staticmethod
-    def get_zero_fraction(tensor, threshold: float = 0.0) -> float:
+    def get_dtype_size(dtype_str: str) -> int:
+        """获取数据类型的字节大小"""
+        dtype_lower = dtype_str.lower()
+        
+        if 'float16' in dtype_lower or 'bfloat16' in dtype_lower:
+            return 2
+        elif 'float32' in dtype_lower:
+            return 4
+        elif 'float64' in dtype_lower or 'double' in dtype_lower:
+            return 8
+        elif 'int8' in dtype_lower or 'uint8' in dtype_lower or 'bool' in dtype_lower:
+            return 1
+        elif 'int16' in dtype_lower or 'uint16' in dtype_lower:
+            return 2
+        elif 'int32' in dtype_lower or 'uint32' in dtype_lower:
+            return 4
+        elif 'int64' in dtype_lower or 'uint64' in dtype_lower:
+            return 8
+        
+        return 4
+
+class TensorStatistics:
+    """张量统计计算"""
+    
+    _stat_cache = CacheSystem(maxsize=1024)
+    
+    @staticmethod
+    def calculate(tensor, deterministic: bool = False) -> Dict[str, Any]:
         """
-        获取张量中零值的比例
+        统计计算
         
         参数:
             tensor: 输入张量
-            threshold: 容差阈值
-            
-        返回:
-            float: 零值比例 (0.0到1.0之间)
+            deterministic: 是否使用确定性算法（避免随机抽样）
         """
+        cache_key = (id(tensor), getattr(tensor, 'dtype', None), 
+                    getattr(tensor, 'shape', None), deterministic)
+        
+        cached = TensorStatistics._stat_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        
+        tensor_np = TensorConverter.to_numpy(tensor)
+        
+        if tensor_np.size == 0:
+            stats = TensorStatistics._create_empty_stats(tensor)
+            TensorStatistics._stat_cache.set(cache_key, stats)
+            return stats
+        
         try:
-            tensor_np = TensorConverter.to_numpy(tensor)
-            
-            if tensor_np.size == 0:
-                return 1.0
-            
-            # 计算零值数量
-            if threshold == 0.0:
-                zero_count = np.count_nonzero(tensor_np == 0)
+            if deterministic:
+                stats = TensorStatistics._calculate_deterministic(tensor, tensor_np)
             else:
-                zero_count = np.count_nonzero(np.abs(tensor_np) <= threshold)
+                if tensor_np.size < 1000000:
+                    stats = TensorStatistics._calculate_small(tensor, tensor_np)
+                else:
+                    stats = TensorStatistics._calculate_large(tensor, tensor_np)
             
-            return zero_count / tensor_np.size
+            TensorStatistics._stat_cache.set(cache_key, stats)
+            return stats
             
         except Exception as e:
-            print(f"警告: 计算零值比例时出错: {e}")
-            return 0.0
+            print(f"警告: 计算统计信息时出错: {e}")
+            stats = TensorStatistics._create_error_stats(tensor)
+            TensorStatistics._stat_cache.set(cache_key, stats)
+            return stats
     
     @staticmethod
-    def find_zero_keys(analyzer, keys: List[str], threshold: float = 0.0, 
-                       show_stats: bool = False, parallel: bool = False) -> Dict[str, Dict[str, Any]]:
-        """
-        查找所有全为零的键
+    def _calculate_small(tensor, tensor_np: np.ndarray) -> Dict[str, Any]:
+        """计算小张量统计"""
+        shape = tensor.shape
+        dtype_str = str(tensor.dtype)
         
-        返回:
-            Dict[str, Dict[str, Any]]: 键名到详细信息的映射
-        """
-        if parallel and len(keys) > 10:
-            return ZeroValueChecker._find_zero_keys_parallel(analyzer, keys, threshold, show_stats)
+        min_val = float(np.min(tensor_np))
+        max_val = float(np.max(tensor_np))
+        mean_val = float(np.mean(tensor_np))
+        std_val = float(np.std(tensor_np))
         
-        zero_keys = {}
+        element_size = TensorConverter.get_dtype_size(dtype_str)
+        total_memory_mb = (tensor_np.size * element_size) / (1024 * 1024)
         
-        for i, key in enumerate(keys, 1):
-            try:
-                tensor = analyzer.file_handle.get_tensor(key)
-                
-                if ZeroValueChecker.is_zero_tensor(tensor, threshold):
-                    shape = tensor.shape
-                    dtype_str = str(tensor.dtype)
-                    element_size = TensorConverter.get_dtype_size(dtype_str)
-                    total_memory_mb = (tensor.numel() * element_size) / (1024 * 1024)
-                    
-                    info = {
-                        'shape': shape,
-                        'dtype': dtype_str,
-                        'num_elements': tensor.numel(),
-                        'memory_mb': total_memory_mb,
-                        'zero_fraction': 1.0
-                    }
-                    
-                    if show_stats:
-                        stats = TensorStatistics.calculate(tensor)
-                        info.update(stats)
-                    
-                    zero_keys[key] = info
-                    
-            except Exception as e:
-                print(f"警告: 检查键 '{key}' 时出错: {e}")
-        
-        return zero_keys
+        return {
+            'shape': shape,
+            'dtype': dtype_str,
+            'size': tensor_np.size,
+            'min': min_val,
+            'max': max_val,
+            'mean': mean_val,
+            'std': std_val,
+            'total_memory_mb': total_memory_mb
+        }
     
     @staticmethod
-    def _find_zero_keys_parallel(analyzer, keys: List[str], threshold: float = 0.0,
-                                show_stats: bool = False) -> Dict[str, Dict[str, Any]]:
-        """并行查找零值键"""
-        zero_keys = {}
-        zero_keys_lock = threading.Lock()
+    def _calculate_large(tensor, tensor_np: np.ndarray) -> Dict[str, Any]:
+        """计算大张量统计（使用随机抽样）"""
+        shape = tensor.shape
+        dtype_str = str(tensor.dtype)
         
-        def process_key(key):
-            try:
-                tensor = analyzer.file_handle.get_tensor(key)
-                
-                if ZeroValueChecker.is_zero_tensor(tensor, threshold):
-                    shape = tensor.shape
-                    dtype_str = str(tensor.dtype)
-                    element_size = TensorConverter.get_dtype_size(dtype_str)
-                    total_memory_mb = (tensor.numel() * element_size) / (1024 * 1024)
-                    
-                    info = {
-                        'shape': shape,
-                        'dtype': dtype_str,
-                        'num_elements': tensor.numel(),
-                        'memory_mb': total_memory_mb,
-                        'zero_fraction': 1.0
-                    }
-                    
-                    if show_stats:
-                        stats = TensorStatistics.calculate(tensor)
-                        info.update(stats)
-                    
-                    with zero_keys_lock:
-                        zero_keys[key] = info
-                        
-            except Exception as e:
-                print(f"警告: 检查键 '{key}' 时出错: {e}")
+        flat = tensor_np.ravel()
+        sample_size = min(10000, len(flat))
         
-        # 并行处理
-        with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
-            futures = {executor.submit(process_key, key): key for key in keys}
-            
-            for i, future in enumerate(as_completed(futures), 1):
-                if i % 100 == 0:
-                    print(f"进度: {i}/{len(keys)} ({i/len(keys)*100:.1f}%)")
+        if len(flat) > sample_size:
+            # 使用固定种子的随机抽样，确保结果可重现
+            rng = np.random.RandomState(42)  # 固定种子
+            sample_idx = rng.choice(len(flat), sample_size, replace=False)
+            sample = flat[sample_idx]
+        else:
+            sample = flat
         
-        return zero_keys
-
-# ============================================================================
-# 文件验证器
-# ============================================================================
-
-class FileValidator:
-    """文件验证器"""
+        min_val = float(np.min(sample))
+        max_val = float(np.max(sample))
+        mean_val = float(np.mean(sample))
+        std_val = float(np.std(sample))
+        
+        element_size = TensorConverter.get_dtype_size(dtype_str)
+        total_memory_mb = (tensor_np.size * element_size) / (1024 * 1024)
+        
+        return {
+            'shape': shape,
+            'dtype': dtype_str,
+            'size': tensor_np.size,
+            'min': min_val,
+            'max': max_val,
+            'mean': mean_val,
+            'std': std_val,
+            'total_memory_mb': total_memory_mb,
+            '_note': f'基于{sample_size}个样本的抽样统计'
+        }
     
     @staticmethod
-    def validate_file_path(file_path: str) -> Path:
-        """验证文件路径"""
-        path = Path(file_path)
+    def _calculate_deterministic(tensor, tensor_np: np.ndarray) -> Dict[str, Any]:
+        """计算确定性统计（避免随机抽样）"""
+        shape = tensor.shape
+        dtype_str = str(tensor.dtype)
         
-        if not path.exists():
-            raise FileNotFoundError(f"文件不存在: {file_path}")
-        
-        if not path.is_file():
-            raise ValueError(f"路径不是文件: {file_path}")
-        
-        if path.suffix.lower() not in ['.safetensors', '.pt']:
-            print(f"警告: 文件扩展名不是.safetensors: {path.suffix}")
-        
-        return path
-
-# ============================================================================
-# safetensors分析器
-# ============================================================================
-
-class SafetensorsAnalyzer:
-    """safetensors分析器"""
-    
-    def __init__(self, file_path: Path):
-        self.file_path = file_path
-        self._file_handle = None
-        self._metadata = None
-    
-    def __enter__(self):
-        self._file_handle = safe_open(
-            self.file_path, framework=DEFAULT_FRAMEWORK, device=DEFAULT_DEVICE
-        )
-        return self
-    
-    def __exit__(self, exc_type, exc_val, exc_tb):
-        if self._file_handle:
-            self._file_handle.__exit__(exc_type, exc_val, exc_tb)
-    
-    @property
-    def file_handle(self):
-        """获取文件句柄属性"""
-        if self._file_handle is None:
-            raise RuntimeError("文件未打开，请在上下文管理器内使用")
-        return self._file_handle
-    
-    @property
-    def metadata(self) -> Dict[str, Any]:
-        """获取元数据"""
-        if self._metadata is None and self._file_handle:
-            self._metadata = self.file_handle.metadata() or {}
-        return self._metadata or {}
-
-# ============================================================================
-# 键列表功能
-# ============================================================================
-
-class KeyLister(SafetensorsAnalyzer):
-    """键列表功能"""
-    
-    def list_all_keys(self, show_metadata: bool = True, compress_level: int = COMPRESS_LEVEL) -> None:
-        """
-        列出所有键，使用智能压缩
-        show_metadata: 是否显示元数据（默认True，符合-m功能）
-        compress_level: 压缩级别
-        """
-        with self as analyzer:
-            keys = list(analyzer.file_handle.keys())
-            metadata = analyzer.metadata
+        # 对于大张量，使用分块计算
+        if tensor_np.size > 1000000:
+            # 分块计算最小值、最大值
+            min_val = np.inf
+            max_val = -np.inf
+            sum_val = 0.0
+            sum_sq_val = 0.0
+            count = 0
             
-            if not keys:
-                print("文件为空，没有任何键")
-                return
-            
-            # 显示文件基本信息
-            print(f"文件: {self.file_path.name}")
-            print(f"大小: {self.file_path.stat().st_size / 1024 / 1024:.2f} MB")
-            print(f"总键数: {len(keys)}")
-            
-            # 显示元数据（默认行为，原-m功能）
-            if show_metadata and metadata:
-                print(f"\n元数据 ({len(metadata)} 项):")
-                for k, v in metadata.items():
-                    if len(str(v)) < 100:
-                        print(f"  {k}: {v}")
-                    else:
-                        print(f"  {k}: {str(v)[:100]}...")
-            
-            # 智能压缩显示键
-            compress_info = str(compress_level if compress_level >= 0 else f"智能模式")
-            print(f"\n键列表 (压缩级别: {compress_info}):")
-            compressed_keys_str = KeyCompressor.format_compressed_keys(keys, compress_level)
-            print(compressed_keys_str)
-            
-            # 添加统计信息
-            if len(keys) > 0:
-                print(f"\n键统计:")
-                print(f"  唯一前缀数: {len(set(k.split('.')[0] for k in keys))}")
-                print(f"  最大深度: {max(k.count('.') for k in keys)}")
+            chunk_size = 100000
+            for i in range(0, tensor_np.size, chunk_size):
+                chunk = tensor_np.flat[i:i+chunk_size]
+                chunk_min = np.min(chunk)
+                chunk_max = np.max(chunk)
+                chunk_sum = np.sum(chunk)
+                chunk_sum_sq = np.sum(chunk * chunk)
+                chunk_count = len(chunk)
                 
-                # 按前缀分组统计
-                prefix_counts = defaultdict(int)
-                for key in keys:
-                    prefix = key.split('.')[0]
-                    prefix_counts[prefix] += 1
+                if chunk_min < min_val:
+                    min_val = chunk_min
+                if chunk_max > max_val:
+                    max_val = chunk_max
                 
-                print(f"  前缀分布:")
-                for prefix, count in sorted(prefix_counts.items(), key=lambda x: x[1], reverse=True)[:5]:
-                    print(f"    {prefix}: {count} 键 ({count/len(keys)*100:.1f}%)")
-
-# ============================================================================
-# 键检查功能
-# ============================================================================
-
-class KeyInspector(SafetensorsAnalyzer):
-    """键检查功能"""
+                sum_val += chunk_sum
+                sum_sq_val += chunk_sum_sq
+                count += chunk_count
+            
+            mean_val = sum_val / count
+            # 使用在线算法计算方差
+            variance = (sum_sq_val / count) - (mean_val * mean_val)
+            std_val = np.sqrt(variance) if variance > 0 else 0.0
+        else:
+            # 小张量直接计算
+            min_val = float(np.min(tensor_np))
+            max_val = float(np.max(tensor_np))
+            mean_val = float(np.mean(tensor_np))
+            std_val = float(np.std(tensor_np))
+        
+        element_size = TensorConverter.get_dtype_size(dtype_str)
+        total_memory_mb = (tensor_np.size * element_size) / (1024 * 1024)
+        
+        return {
+            'shape': shape,
+            'dtype': dtype_str,
+            'size': tensor_np.size,
+            'min': min_val,
+            'max': max_val,
+            'mean': mean_val,
+            'std': std_val,
+            'total_memory_mb': total_memory_mb
+        }
     
-    def show_keys(self, key_patterns: List[str], show_values: bool = False, 
-                  value_range: str = "", show_stats: bool = False,
-                  exact_match: bool = False, show_metadata: bool = False,
-                  zero_check: bool = False, zero_threshold: float = 0.0) -> None:
-        """
-        显示键的详细信息
-        
-        参数:
-        - show_values: 是否显示值
-        - value_range: 值范围字符串
-        - show_stats: 是否显示统计信息
-        - show_metadata: 是否显示元数据（当不显示值和统计时自动显示）
-        - zero_check: 是否检查零值键
-        - zero_threshold: 零值容差阈值
-        """
-        with self as analyzer:
-            all_keys = list(analyzer.file_handle.keys())
-            matched_keys = KeyMatcher.match_many(key_patterns, all_keys, exact_match)
-            
-            if not matched_keys:
-                print("没有找到任何匹配的键")
-                return
-            
-            # 如果指定了零值检查，优先执行
-            if zero_check:
-                self.find_zero_keys(key_patterns, zero_threshold, exact_match, show_stats)
-                return
-            
-            # 确定显示模式
-            detailed_mode = show_values or show_stats
-            if not detailed_mode and not show_metadata:
-                # 默认显示元数据
-                show_metadata = True
-            
-            print(f"找到 {len(matched_keys)} 个匹配的键:\n")
-            
-            if detailed_mode:
-                # 详细模式：显示形状、统计、值等
-                self._show_keys_detailed(matched_keys, analyzer, show_values, value_range, show_stats)
-            elif show_metadata:
-                # 元数据模式：显示键、形状和元数据
-                self._show_keys_with_metadata(matched_keys, analyzer)
-            else:
-                # 简要模式：只显示键和形状
-                self._show_keys_brief(matched_keys, analyzer)
+    @staticmethod
+    def _create_empty_stats(tensor) -> Dict[str, Any]:
+        return {
+            'shape': tensor.shape if hasattr(tensor, 'shape') else 'unknown',
+            'dtype': str(tensor.dtype) if hasattr(tensor, 'dtype') else 'unknown',
+            'size': 0,
+            'min': 0.0, 'max': 0.0, 'mean': 0.0, 'std': 0.0,
+            'total_memory_mb': 0.0
+        }
     
-    def _show_keys_brief(self, matched_keys: List[str], analyzer):
-        """简要显示键"""
-        output_buffer = []
-        for i, key in enumerate(matched_keys, 1):
-            try:
-                shape = analyzer.file_handle.get_slice(key).get_shape()
-                output_buffer.append(f"{i:3d}. {key}: {shape}")
-            except Exception as e:
-                output_buffer.append(f"{i:3d}. {key}: [无法获取形状: {e}]")
-            
-            if len(output_buffer) >= PRINT_BATCH_SIZE:
-                BatchProcessor.print_batch(output_buffer)
-                output_buffer.clear()
-        
-        if output_buffer:
-            BatchProcessor.print_batch(output_buffer)
+    @staticmethod
+    def _create_error_stats(tensor) -> Dict[str, Any]:
+        return {
+            'shape': tensor.shape if hasattr(tensor, 'shape') else 'unknown',
+            'dtype': str(tensor.dtype) if hasattr(tensor, 'dtype') else 'unknown',
+            'size': 'unknown',
+            'min': 'N/A', 'max': 'N/A', 'mean': 'N/A', 'std': 'N/A',
+            'total_memory_mb': 'N/A'
+        }
     
-    def _show_keys_with_metadata(self, matched_keys: List[str], analyzer):
-        """显示键和元数据"""
-        output_buffer = []
+    @staticmethod
+    def format_statistics(stats: Dict[str, Any]) -> str:
+        """格式化统计信息为字符串"""
+        lines = []
+        lines.append(f"数据类型: {stats['dtype']}")
         
-        for i, key in enumerate(matched_keys, 1):
-            try:
-                shape = analyzer.file_handle.get_slice(key).get_shape()
-                output_buffer.append(f"{i:3d}. {key}")
-                output_buffer.append(f"    形状: {shape}")
-                
-                # 尝试获取张量计算元素数量
-                try:
-                    tensor = analyzer.file_handle.get_tensor(key)
-                    output_buffer.append(f"    元素: {tensor.numel():,}")
-                except:
-                    pass
-                
-                output_buffer.append("")
-                
-            except Exception as e:
-                output_buffer.append(f"{i:3d}. {key}: [无法获取信息: {e}]")
-                output_buffer.append("")
-            
-            if len(output_buffer) >= PRINT_BATCH_SIZE * 2:
-                BatchProcessor.print_batch(output_buffer)
-                output_buffer.clear()
+        if stats.get('total_memory_mb', 'N/A') != 'N/A':
+            lines.append(f"内存占用: {stats['total_memory_mb']:.2f} MB")
         
-        if output_buffer:
-            BatchProcessor.print_batch(output_buffer)
-    
-    def _show_keys_detailed(self, matched_keys: List[str], analyzer, 
-                           show_values: bool, value_range: str, show_stats: bool):
-        """详细显示键"""
-        output_buffer = []
-        
-        for batch in BatchProcessor.process_in_batches(matched_keys, PRINT_BATCH_SIZE):
-            for key in batch:
-                try:
-                    tensor = analyzer.file_handle.get_tensor(key)
-                    shape = tensor.shape
-                    
-                    output_buffer.append(f"\n{'='*60}")
-                    output_buffer.append(f"键: {key}")
-                    output_buffer.append(f"形状: {shape}")
-                    
-                    # 计算元素总数
-                    try:
-                        num_elements = 1
-                        for dim in shape:
-                            num_elements *= dim
-                        output_buffer.append(f"元素总数: {num_elements:,}")
-                    except:
-                        pass
-                    
-                    # 显示统计信息
-                    if show_stats:
-                        stats = TensorStatistics.calculate(tensor)
-                        stats_str = TensorStatistics.format_statistics(stats)
-                        output_buffer.append(f"统计信息:\n{stats_str}")
-                    
-                    # 显示值
-                    if show_values:
-                        tensor_np = TensorConverter.to_numpy(tensor)
-                        range_spec = RangeParser.parse_range(value_range, shape)
-                        value_str = RangeParser.format_slice_for_display(tensor_np, range_spec)
-                        output_buffer.append(f"值:\n{value_str}")
-                    
-                    output_buffer.append("")
-                    
-                except Exception as e:
-                    output_buffer.append(f"\n{'='*60}")
-                    output_buffer.append(f"键: {key}")
-                    output_buffer.append(f"错误: {e}")
-                    output_buffer.append("")
-            
-            # 打印当前批次
-            BatchProcessor.print_batch(output_buffer)
-            output_buffer.clear()
-    
-    def find_zero_keys(self, key_patterns: Optional[List[str]] = None, 
-                       threshold: float = 0.0, exact_match: bool = False,
-                       show_stats: bool = False, parallel: bool = True) -> None:
-        """
-        查找并显示零值键
-        
-        参数:
-        - key_patterns: 键模式列表，None表示所有键
-        - threshold: 零值阈值
-        - exact_match: 是否精确匹配
-        - show_stats: 是否显示统计信息
-        - parallel: 是否使用并行处理
-        """
-        with self as analyzer:
-            all_keys = list(analyzer.file_handle.keys())
-            
-            if key_patterns:
-                keys = KeyMatcher.match_many(key_patterns, all_keys, exact_match)
-                if not keys:
-                    print("没有找到任何匹配的键")
-                    return
-                print(f"在 {len(keys)} 个匹配的键中查找零值键...")
-            else:
-                keys = all_keys
-                print(f"在 {len(keys)} 个键中查找零值键...")
-            
-            zero_keys = ZeroValueChecker.find_zero_keys(
-                analyzer, keys, threshold, show_stats, parallel
+        if stats['min'] != 'N/A':
+            lines.append(
+                f"数值范围: [{stats['min']:.6f}, {stats['max']:.6f}], "
+                f"平均值: {stats['mean']:.6f}, "
+                f"标准差: {stats['std']:.6f}"
             )
-            
-            if not zero_keys:
-                print(f"\n没有找到全为零的键 (阈值: {threshold})")
-                return
-            
-            print(f"\n找到 {len(zero_keys)} 个全为零的键 (阈值: {threshold}):")
-            
-            # 按内存占用排序
-            sorted_keys = sorted(zero_keys.items(), 
-                               key=lambda x: x[1].get('memory_mb', 0), 
-                               reverse=True)
-            
-            total_memory = 0
-            for i, (key, info) in enumerate(sorted_keys, 1):
-                shape = info['shape']
-                dtype = info['dtype']
-                memory_mb = info.get('memory_mb', 0)
-                total_memory += memory_mb
-                
-                print(f"\n{i:3d}. {key}")
-                print(f"    形状: {shape}")
-                print(f"    数据类型: {dtype}")
-                print(f"    元素数量: {info.get('num_elements', 'N/A'):,}")
-                print(f"    内存占用: {memory_mb:.2f} MB")
-                
-                if show_stats and 'min' in info and info['min'] != 'N/A':
-                    print(f"    数值范围: [{info['min']:.6f}, {info['max']:.6f}]")
-                    print(f"    平均值: {info['mean']:.6f}, 标准差: {info['std']:.6f}")
-            
-            print(f"\n总计: {len(zero_keys)} 个零值键，占用 {total_memory:.2f} MB")
-            
-            # 按形状分组统计
-            shape_groups = defaultdict(list)
-            for key, info in zero_keys.items():
-                shape_str = str(info['shape'])
-                shape_groups[shape_str].append(key)
-            
-            if shape_groups:
-                print(f"\n按形状分组:")
-                for shape_str, keys_list in sorted(shape_groups.items(), 
-                                                  key=lambda x: len(x[1]), 
-                                                  reverse=True)[:5]:
-                    group_memory = sum(zero_keys[k].get('memory_mb', 0) for k in keys_list)
-                    print(f"  {shape_str}: {len(keys_list)} 个键 ({group_memory:.2f} MB)")
-            
-            # 按数据类型分组统计
-            dtype_groups = defaultdict(list)
-            for key, info in zero_keys.items():
-                dtype = info['dtype']
-                dtype_groups[dtype].append(key)
-            
-            if dtype_groups:
-                print(f"\n按数据类型分组:")
-                for dtype, keys_list in sorted(dtype_groups.items(), 
-                                              key=lambda x: len(x[1]), 
-                                              reverse=True):
-                    group_memory = sum(zero_keys[k].get('memory_mb', 0) for k in keys_list)
-                    print(f"  {dtype}: {len(keys_list)} 个键 ({group_memory:.2f} MB)")
+        
+        if '_note' in stats:
+            lines.append(f"注: {stats['_note']}")
+        
+        return '\n'.join(lines)
 
-# ============================================================================
-# 命令行接口
-# ============================================================================
-
-class ArgumentParserBuilder:
-    """增强的参数解析器"""
+class KeyMatcher:
+    """键匹配工具"""
+    
+    _pattern_cache = CacheSystem(maxsize=CACHE_SIZE)
     
     @staticmethod
-    def build() -> argparse.ArgumentParser:
-        parser = argparse.ArgumentParser(
-            description="safetensors文件查看工具",
-            formatter_class=argparse.RawDescriptionHelpFormatter,
-            epilog="""
-显示模式:
-  无参数: 显示所有键（智能压缩）+ 元数据
-  -k: 搜索键，显示形状和元数据
-  -k -v: 搜索键，显示形状、值和统计
-  -k -s: 搜索键，显示形状和统计
-  -k -v -s: 搜索键，显示完整信息
-  -z: 检查并显示值全为零的键
-  -zt: 定义零值的阈值（默认0.0）
-
-值范围格式示例:
-  -v 5                # 显示前5个值
-  -v 2:10            # 显示索引2到9
-  -v 0:100:10        # 显示0到99，步长为10
-  -v first:5         # 显示前5个
-  -v last:5          # 显示最后5个
-  -v center:5        # 显示中间5个
-  -v sample:10       # 均匀采样10个
-  -v 0:5,0:5         # 二维切片: 行0-4, 列0-4
-  -v ...,-5:         # 最后一维的最后5个
-
-使用示例:
-  %(prog)s model.safetensors                    # 显示所有键+元数据
-  %(prog)s model.safetensors -k "*.weight"      # 搜索键，显示形状+元数据
-  %(prog)s model.safetensors -k "*.weight" -v 5 # 搜索键，显示前5个值
-  %(prog)s model.safetensors -k "*.weight" -s   # 搜索键，显示统计
-  %(prog)s model.safetensors -k "*.weight" -v "first:5,last:5" -s
-  %(prog)s model.safetensors -c 2               # 压缩级别2显示键
-  %(prog)s model.safetensors -z                 # 检查所有键中全为零的键
-  %(prog)s model.safetensors -k "*.bias" -z     # 检查所有bias键是否全为零
-  %(prog)s model.safetensors -k "*.weight" -zt 1e-6 -s  # 检查权重，容差1e-6，显示统计
-  %(prog)s model.safetensors -z -zt 0.001       # 使用0.001阈值检查零值
-        """
-        )
+    def compile_pattern(pattern: str) -> Pattern[str]:
+        """编译模式，支持缓存"""
+        cached = KeyMatcher._pattern_cache.get(pattern)
+        if cached is not None:
+            return cached
         
-        # 必需参数
-        parser.add_argument("file", help="safetensors文件路径")
-        
-        # 操作模式
-        action_group = parser.add_mutually_exclusive_group()
-        action_group.add_argument("-k", "--keys", help="要查看的键模式，用逗号分隔")
-        
-        # 性能参数
-        parser.add_argument("-bsz", "--batch-size", type=int, default=PRINT_BATCH_SIZE, 
-                          help="批量处理大小")
-        parser.add_argument("-nc", "--no-cache", action="store_true", help="禁用缓存")
-        parser.add_argument("-c", "--compress", type=int, choices=[0, 1, 2, 3], default=COMPRESS_LEVEL,
-                          help="键显示压缩级别 (0-关, 1-低, 2-中, 3-高)")
-        
-        # 显示选项
-        parser.add_argument("-v", "--values", nargs='?', const=str(DEFAULT_VALUE_LIMIT), default="",
-                          help="显示张量的值，可选指定范围")
-        parser.add_argument("-s", "--stats", action="store_true", help="显示统计信息")
-        parser.add_argument("-e", "--exact", action="store_true", help="使用精确匹配")
-        parser.add_argument("-q", "--quiet", action="store_true", help="静默模式")
-        
-        # 零值检查参数
-        parser.add_argument("-z", "--zero-check", action="store_true", 
-                          help="检查并显示值全为零的键")
-        parser.add_argument("-zt", "--zero-threshold", type=float, default=0.0,
-                          help="定义零值的阈值（浮点数的容差）")
-        parser.add_argument("-np", "--no-parallel", action="store_true", 
-                          help="禁用零值检查的并行处理")
-        
-        return parser
-
-class CommandExecutor:
-    """增强的命令执行器"""
+        compiled = re.compile(fnmatch.translate(pattern))
+        KeyMatcher._pattern_cache.set(pattern, compiled)
+        return compiled
     
-    def __init__(self, args: argparse.Namespace):
-        self.args = args
+    @staticmethod
+    def match(pattern: str, all_keys: List[str], exact_match: bool = False) -> List[str]:
+        """匹配函数"""
+        if not all_keys:
+            return []
         
-        # 更新全局配置
-        global PRINT_BATCH_SIZE, COMPRESS_LEVEL
-        PRINT_BATCH_SIZE = args.batch_size
-        COMPRESS_LEVEL = args.compress
+        if exact_match:
+            return KeyMatcher._exact_match_(pattern, all_keys)
         
-        # 禁用缓存
-        if args.no_cache:
-            TensorConverter.clear_cache()
+        if not KeyMatcher._has_wildcard(pattern):
+            return KeyMatcher._substring_match_(pattern, all_keys)
+        
+        return KeyMatcher._wildcard_match_(pattern, all_keys)
     
-    def execute(self) -> None:
-        """执行命令"""
-        if self.args.quiet:
-            self._enable_quiet_mode()
+    @staticmethod
+    def match_many(patterns: List[str], all_keys: List[str], exact_match: bool = False) -> List[str]:
+        """批量匹配多个模式"""
+        if not patterns or not all_keys:
+            return []
         
+        matched = set()
+        for pattern in patterns:
+            matched.update(KeyMatcher.match(pattern, all_keys, exact_match))
+        
+        return sorted(matched)
+    
+    @staticmethod
+    def _exact_match_(pattern: str, all_keys: List[str]) -> List[str]:
+        """精确匹配"""
+        key_set = set(all_keys)
+        return [pattern] if pattern in key_set else []
+    
+    @staticmethod
+    def _substring_match_(pattern: str, all_keys: List[str]) -> List[str]:
+        """子字符串匹配"""
+        return [key for key in all_keys if pattern in key]
+    
+    @staticmethod
+    def _wildcard_match_(pattern: str, all_keys: List[str]) -> List[str]:
+        """通配符匹配"""
         try:
-            file_path = FileValidator.validate_file_path(self.args.file)
-            self._execute_command(file_path)
-                
-        except (FileNotFoundError, ValueError) as e:
-            print(f"错误: {e}")
-            sys.exit(1)
+            regex = KeyMatcher.compile_pattern(pattern)
+            return list(filter(regex.match, all_keys))
+        except re.error:
+            return [key for key in all_keys if fnmatch.fnmatch(key, pattern)]
     
-    def _enable_quiet_mode(self):
-        """启用静默模式"""
-        sys.stdout = open(os.devnull, 'w')
-    
-    def _execute_command(self, file_path: Path):
-        """执行具体命令"""
-        if self.args.zero_check:
-            # 零值检查模式
-            self._execute_zero_check(file_path)
-        elif self.args.keys:
-            # 查看键模式
-            self._execute_keys(file_path)
-        else:
-            # 无参数：显示所有键（智能压缩）+ 元数据
-            self._execute_default(file_path)
-    
-    def _execute_zero_check(self, file_path: Path):
-        """执行零值检查"""
-        if self.args.keys:
-            key_patterns = [p.strip() for p in self.args.keys.split(',') if p.strip()]
-        else:
-            key_patterns = None
-        
-        inspector = KeyInspector(file_path)
-        inspector.find_zero_keys(
-            key_patterns=key_patterns,
-            threshold=self.args.zero_threshold,
-            exact_match=self.args.exact,
-            show_stats=self.args.stats,
-            parallel=not self.args.no_parallel
-        )
-    
-    def _execute_keys(self, file_path: Path):
-        """查看键"""
-        key_patterns = [p.strip() for p in self.args.keys.split(',') if p.strip()]
-        if not key_patterns:
-            print("错误: 未提供有效的键模式")
-            sys.exit(1)
-        
-        # 确定显示模式
-        show_values = bool(self.args.values)  # 有值参数表示显示值
-        show_stats = self.args.stats
-        value_range = self.args.values if isinstance(self.args.values, str) else ""
-        
-        # 当显示值或统计时，不显示元数据
-        show_metadata = not (show_values or show_stats)
-        
-        inspector = KeyInspector(file_path)
-        inspector.show_keys(
-            key_patterns,
-            show_values=show_values,
-            value_range=value_range,
-            show_stats=show_stats,
-            exact_match=self.args.exact,
-            show_metadata=show_metadata,
-            zero_check=False,  # 零值检查已独立处理
-            zero_threshold=0.0
-        )
-    
-    def _execute_default(self, file_path: Path):
-        """无参数：显示所有键（智能压缩）+ 元数据"""
-        lister = KeyLister(file_path)
-        lister.list_all_keys(show_metadata=True, compress_level=self.args.compress)
-
-# ============================================================================
-# 主程序入口
-# ============================================================================
-
-def main():
-    """主函数"""
-    parser = ArgumentParserBuilder.build()
-    args = parser.parse_args()
-    
-    executor = CommandExecutor(args)
-    executor.execute()
-
-if __name__ == "__main__":
-    main()
+    @staticmethod
+    def _has_wildcard(pattern: str) -> bool:
+        """检查是否包含通配符"""
+        return '*' in pattern or '?' in pattern or '[' in pattern
 ```
